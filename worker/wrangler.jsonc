@@ -1,0 +1,30 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "inkforge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-09-01",
+  "assets": {
+    "directory": "../web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "inkforge-db",
+      "database_id": "52eb6151-295c-4ffb-aff5-67bd476c02f1",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [{ "binding": "LIB", "bucket_name": "inkforge-library" }],
+  "vars": {
+    // Cloudflare Access team name (<team>.cloudflareaccess.com) and the app's AUD tag.
+    "ACCESS_TEAM": "panf2333",
+    "ACCESS_AUD": ""
+  },
+  // Only reachable through the custom domain, which sits behind Cloudflare Access.
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "ink.clarkpf.top", "custom_domain": true }]
+}

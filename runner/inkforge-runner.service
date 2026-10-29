@@ -1,0 +1,16 @@
+[Unit]
+Description=InkForge runner (claims jobs from ink.clarkpf.top, runs agy, daily ranking crawl)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/workspace/myproject/inkforge/runner
+EnvironmentFile=%h/.config/inkforge/runner.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -m inkforge_runner.main
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
