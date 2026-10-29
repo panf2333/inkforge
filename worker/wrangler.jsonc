@@ -21,7 +21,7 @@
   "vars": {
     // Cloudflare Access team name (<team>.cloudflareaccess.com) and the app's AUD tag.
     "ACCESS_TEAM": "panf2333",
-    "ACCESS_AUD": ""
+    "ACCESS_AUD": "f6d068de59d4ee7657a53bbedd53b73797e9b68826909ad622dd0f309c66de38"
   },
   // Only reachable through the custom domain, which sits behind Cloudflare Access.
   "workers_dev": false,
