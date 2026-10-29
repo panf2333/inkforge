@@ -60,11 +60,29 @@
 ### 任务流
 
 ```
-前端点"生成第 12 章" → Worker 写入 jobs 表(status=queued)
-  → Runner 领取(status=running) → 从 D1/R2 拉上下文包 → agy 生成
-  → 分段回传进度 → 写入 R2 的 chapters/0012.md、更新 D1 → status=done
+前端点"生成第 12 章" → Worker 写入 job 表(status=queued)
+  → Runner 领取 → 从 D1/R2 拉上下文包 → agy 生成
+  → 分段回传进度（每次回传同时续租）→ 写入 R2 的 chapters/0012.md、更新 D1 → status=done
   → 触发后处理任务：章节摘要、人物状态更新、伏笔检查、向量入库
 ```
+
+**领取与租约**（防止 Runner 崩溃后任务永远卡在 running，也防止重复领取）：
+
+```sql
+-- 原子领取：一条语句完成，两个 Runner 不会领到同一个任务
+UPDATE job SET status='running', runner_id=?, claimed_at=now, lease_until=now+5min,
+       attempts=attempts+1
+WHERE id = (SELECT id FROM job
+            WHERE status='queued'
+               OR (status='running' AND lease_until < now)   -- 租约过期的任务重新领取
+            ORDER BY created_at LIMIT 1)
+  AND attempts < max_attempts
+RETURNING *;
+```
+
+- Runner 每 30 秒发一次心跳（或随进度回传）把 `lease_until` 往后推。
+- 租约过期没续上 → 任务被重新领取；`attempts` 达到上限 → `status=failed`，在网页上显示错误，可手动重试。
+- 回传结果时校验 `runner_id`，旧的 Runner 晚到的结果直接丢弃。
 
 ## 2. LLM 后端方案
 
@@ -86,26 +104,37 @@ agy --input-format stream-json --output-format stream-json \
 
 | 项 | 结论 | 处理 |
 |---|---|---|
-| 系统开销 | 每轮约 6.8k input token，常驻会话也省不掉，未命中缓存 | 尽量把一次请求做大（整段而不是逐句）；轻量任务交给 API 后端 |
-| 上下文延续 | 同一会话内自动保持 | 一篇短故事 / 一个阶段用一个会话 |
-| 历史膨胀 | 每轮带上全部历史，token 越来越多 | 超过阈值就让它总结，然后开新会话，把总结带过去；跨进程可用 `--conversation <id>` 恢复 |
-| 它是 agent | 自带 `run_command`、`write_to_file`、`generate_image` 等工具，权限模式为 `request-review` | 在空的隔离目录运行，加 `--sandbox`；提示词禁止使用工具；检测到非预期的工具调用就中断 |
+| 系统开销 | 每轮固定开销按模型不同：Claude 约 5.7k、Gemini 约 7.1k input token（试跑实测），常驻会话也省不掉，未命中缓存 | 开销值按模型写进配置（`overhead_tokens`），不硬编码；尽量把一次请求做大 |
+| 上下文延续 | 同一会话内自动保持 | 只用于对话式步骤（见下面"两种调用模式"） |
+| 历史膨胀 | 每轮带上全部历史，token 越来越多 | 对话式会话计入预算，超过阈值就总结后换新会话；跨进程可用 `--conversation <id>` 恢复 |
+| 它是 agent | 自带 `run_command`、`write_to_file`、`generate_image` 等工具，权限模式为 `request-review`；无头模式下一旦发起工具调用会**一直等待批准而卡死** | 在空的隔离目录运行，加 `--sandbox`；提示词禁止使用工具；解析事件流，**出现任何工具调用步骤立即中止**；每轮设超时，超时就杀进程重启 |
 | 结构化输出 | 支持 `--json-schema` | 人设卡、节拍表、状态更新都用 schema 强制输出 JSON |
+
+**两种调用模式**：
+
+| 模式 | 用在哪 | 上下文来源 |
+|---|---|---|
+| **单次调用（默认）** | 正文生成、润色、抽取、摘要、审稿等所有生成任务 | 每次开新会话，上下文**只来自 ContextPack**（见 5.2），不带会话历史，避免历史和上下文包重复、超窗 |
+| **对话式会话** | 网页上和 AI 反复讨论人物卡、节拍表这类需要来回修改的步骤 | 会话历史；历史 token 计入预算，超阈值就总结换新会话 |
 
 `AgySession` 封装：
 
 ```
 AgySession
-├── start(model, workdir)   常驻 subprocess
-├── send(prompt) -> (text, usage)   写一行 NDJSON，读到 result 为止
-├── rotate(summary)         总结后换新会话
+├── start(model, workdir)          subprocess，隔离目录 + --sandbox
+├── send(prompt, timeout) -> (text, usage)
+│     写一行 NDJSON，读事件直到 result；
+│     出现工具调用步骤 → 中止并报错；超时 → kill 进程，任务标记可重试
+├── history_tokens()               对话式模式下累计的历史 token
+├── rotate(summary)                总结后换新会话
 └── 每轮 usage 写入 llm_call_log
+run_once(model, prompt, schema?)   单次调用模式：起进程 → send → 关闭
 ```
 
 ### 2.1.1 额度原则
 
 - **抓取不消耗 LLM 额度**，只有 LLM 处理才消耗。所以抓取可以按需，LLM 处理要省。
-- 每次调用有约 6k token 的固定开销，所以**批量处理**：一次调用处理 30–50 条评论或一整个榜单，不要一条一调。
+- 每次调用有 5.7k–7.1k token 的固定开销（视模型而定），所以**批量处理**：一次调用处理 30–50 条评论或一整个榜单，不要一条一调。
 - 低价值任务（抽取、摘要、标签映射）用 Flash low；高价值任务（大纲、正文、润色）才用强模型。
 - 每次调用记录 usage；遇到限流就自动降级到下一个模型，并在面板上显示。
 
@@ -125,17 +154,29 @@ AgySession
 providers:
   agy:      { kind: agy, workdir: ~/.inkforge/agy-sandbox, sandbox: true }
   gemini:   { kind: openai_compat, base_url: https://generativelanguage.googleapis.com/v1beta/openai/, api_key: ${GEMINI_API_KEY} }
-  cliproxy: { kind: openai_compat, base_url: http://172.23.0.2:8317/v1, api_key: ${CLIPROXY_KEY}, enabled: false }
+  cliproxy: { kind: openai_compat, base_url: https://<nginx 网关域名>/v1, api_key: ${CLIPROXY_KEY}, enabled: false }
+  # 走 nginx 网关 cliproxyapi-gateway，不要写容器 IP（容器重建后 IP 会变）
 
 routing:   # 初始值来自 2026-10-29 试跑，正式评测后更新
   bible:     agy/claude-opus-5-5-medium    # 世界观、人设、大纲（重逻辑）
   draft:     agy/gemini-4-argon-medium     # 正文初稿（网文节奏），备选 claude-sonnet-5-5-medium
   polish:    agy/claude-sonnet-5-5-medium  # 润色、去 AI 味
   review:    agy/claude-sonnet-5-5-medium  # 一致性审稿
-  extract:   agy/gemini-3.8-flash-low      # 评论抽取、标签映射、摘要
+  extract:   agy/gemini-3.8-flash-low      # 评论抽取、标签映射、摘要（试跑只测了 medium，low 档待评测确认）
   report:    agy/gemini-4-argon-medium     # 周报、选题建议
-  fallback:  gemini/<flash 模型>
+
+fallback:    # 按任务分级，不是一个全局 fallback
+  low_value:            # extract / summarize / report：可以降级到 API 免费层
+    - agy/gemini-3.8-flash-low
+    - gemini/<填具体模型名>
+  creative:             # bible / draft / polish / review：涉及未发表的稿件
+    - agy/claude-sonnet-5-5-medium
+    - agy/gemini-4-argon-medium
+    # 不降级到免费层（免费层数据可能被用于改进产品）；
+    # 只有配置了付费 Key 才加 gemini 付费层；都不可用就让任务排队等待，并在面板提示
 ```
+
+`<填具体模型名>` 在 P0 实现时从 AI Studio 的可用模型列表确定，配置加载时校验，不允许占位符。
 
 ### 2.5 模型评测模块（`runner/bench/`）
 
@@ -170,6 +211,16 @@ routing:   # 初始值来自 2026-10-29 试跑，正式评测后更新
 ## 3. 书库组织：按章拆分的 Markdown
 
 每本书在 R2 上是一个目录（本机 `library/` 有一份 git 镜像）。**一章一个文件，大纲和正文分开**，生成时按需分批加载。
+
+**唯一权威来源**（同一份数据只在一个地方修改，其他地方都是导出）：
+
+| 数据 | 权威来源 | 其他副本 |
+|---|---|---|
+| 结构化数据：书目、标签、人物卡字段、关系、伏笔、人物状态、时间线、选题卡 | **D1** | R2 里的 `book.yaml`、`relations.yaml`、`memory/*.yaml`、人物卡 frontmatter 都是从 D1 **导出**的只读快照 |
+| 长文本：正文、大纲、章纲、人物小传、设定、摘要 | **R2 的 md** | D1 只存索引（路径、字数、版本） |
+| `library/` 本地镜像 | 不是权威来源 | Runner 定时从 D1 + R2 导出，用 git 记录版本，作为备份 |
+
+网页上的所有编辑（包括确认状态 diff）都只写权威来源，写完再触发导出。ContextPack 和审稿 agent 只读权威来源，不读导出文件。下面目录结构里的 yaml 文件都按导出快照理解。
 
 ```
 library/<book-slug>/
@@ -325,6 +376,8 @@ rationale:
 
 采集规则：
 - 只抓**公开的榜单和书籍详情元数据**，不抓正文；每个站点低频率、加随机间隔、遵守 robots。
+- **只采集页面上本来就是明文的字段。** 番茄等站点会用自定义字体混淆部分文字或数字。P0 写采集器前先逐个检查每个字段是不是明文；凡是用混淆字体渲染的字段**直接放弃，不做字体解码**（解码就是绕过技术保护措施，和第 0 节的边界冲突）。
+- 质量检查加一条：字段里出现私有区 Unicode 字符（U+E000–U+F8FF）或乱码，就判定这个字段被混淆，告警并丢弃该字段。
 - 每个榜单做数据质量检查：有效条目数（≥15，小平台 ≥10）、必填字段（排名、书名、作者）缺失就告警，不入分析。
 - 页面结构变了导致解析失败时，告警并跳过当天，不要写入脏数据。
 - 各平台指标口径不同（番茄看流量和完读、起点看订阅和月票、晋江看收藏和积分），**不跨平台直接比数字，只比排名和趋势**。
@@ -469,8 +522,10 @@ gdrive:InkForge/
 
 每次生成前，Runner 按 token 预算组装：
 
+生成任务默认走**单次调用模式**（见 2.1），会话里没有历史，上下文全部来自这个包；对话式会话则还要减去已有历史。
+
 ```
-预算 ≈ 模型窗口 − 6.8k(agy 开销) − 预期输出
+预算 ≈ 模型窗口 − overhead_tokens(按模型配置) − 会话历史(单次调用为 0) − 预期输出
 1. 常驻层（必选）
 2. 本章章纲（必选）
 3. 结构化状态中相关的条目
@@ -500,8 +555,8 @@ gdrive:InkForge/
 | 前端 | React + Vite + TypeScript，部署到 Cloudflare Pages；编辑器用 Milkdown 或 Tiptap（Markdown）；关系图用 Cytoscape.js |
 | API | Cloudflare Workers + Hono |
 | 数据 | D1（元数据、索引、任务）、R2（md 和图片）、Vectorize（向量） |
-| 鉴权 | Cloudflare Access 保护 Web；Runner 用独立的 Bearer Token |
-| Runner | Python 3.11+；httpx；Typer（命令行调试）；pydantic（schema） |
+| 鉴权 | Cloudflare Access 保护 Web；Runner 用 **Access Service Token**（请求头 `CF-Access-Client-Id` / `CF-Access-Client-Secret`）通过 Access，Worker 内部再校验 Runner 专用 token 并只开放 `/api/runner/*`。否则 Access 会在请求到达 Worker 前就把 Runner 拦下（返回登录页） |
+| Runner | Python 3.11+；httpx；pydantic（schema）；无用户命令行，所有操作走网页 |
 | 采集 | httpx + selectolax；动态页面用 Playwright；只抓公开元数据，限速、遵守 robots |
 | 部署 | wrangler；Runner 用 systemd 常驻 |
 
@@ -516,14 +571,17 @@ gdrive:InkForge/
 | `outline_node` | id, book_id, parent_id, level(全书/卷/章), ord, r2_path |
 | `chapter` | id, book_id, ord, title, r2_path, word_count, status, version |
 | `foreshadow` | id, book_id, content, planted_ch, resolved_ch |
-| `job` | id, book_id, kind, payload, status, progress, result, created_at |
+| `job` | id, book_id, kind, payload, status(queued/running/done/failed), progress, result, runner_id, claimed_at, lease_until, heartbeat_at, attempts, max_attempts, error, created_at |
+| `idea` | id, title, logline, tags, hook, twist, ending, source(ai/pasted/variant/weekly_report), raw_text, heat_evidence_json, status, book_id, created_at |
 | `rationale` | book_id, decided_at, angle, hypothesis, evidence_json, review_after, outcome_json |
 | `ext_book` | id, platform, platform_book_id, title, author, channel, intro, url, first_seen |
 | `ext_book_metric` | ext_book_id, date, word_count, readers, rating, status |
 | `ext_book_tag` | ext_book_id, tag_id, source(原生/推断) |
 | `platform_tag` | platform, raw_name, tag_id, status(已映射/待映射) |
 | `rank_snapshot` | platform, list_name, date, rank, ext_book_id |
-| `tag_daily_metric` | tag_id(或组合), date, platform, heat_index, competition, trend_7d, trend_30d |
+| `tag_combo` | id, combo_key(排序后的 tag_id 拼接，唯一), size |
+| `tag_combo_member` | combo_id, tag_id |
+| `tag_daily_metric` | subject_type(tag/combo), subject_id, date, platform, heat_index, competition, trend_7d, trend_30d |
 | `research_report` | date, kind(日报/周报), r2_path |
 | `pattern` | id, type(套路/爽点/毒点/结构), name, description, position, tags, evidence_count |
 | `pattern_evidence` | pattern_id, ext_book_id, source(优书网/龙空/贴吧/…), url, quote, extracted_at |
@@ -556,18 +614,49 @@ inkforge/
 
 | 阶段 | 内容 | 验收标准 | 预估 |
 |---|---|---|---|
-| **P0** | ① Runner 的 `AgySession` + 短故事 CLI（纯本地，写入 `library/`）② 番茄 + 知乎盐言榜单采集，存本地 SQLite | 一句话创意 → 人物卡 → 节拍表 → 1–3 万字初稿 → 润色，按段拆成 md；每日自动抓到榜单数据 | 1–2 周 |
-| **P1** | Worker + D1 + R2 + 任务队列；Runner 拉任务；前端：书库（标签筛选）、章节阅读和编辑、**数据面板第一版**（标签趋势、今日简报） | 在网页上发起生成并看到流式进度；面板能看标签热度曲线 | 2–3 周 |
+| **P0** | **不做命令行，直接上网站。** ① Worker + D1 + R2 + Pages 骨架，Cloudflare Access 登录 ② Runner：`AgySession` + 任务拉取与流式回传 ③ 网页短故事工作台：创意池（AI 推荐 / 自己粘贴 / 变体）→ 选一条开书 → 人物卡 → 节拍表 → 分段正文 → 润色，每一步可在网页上编辑后再往下 ④ 番茄 + 知乎盐言榜单采集（Runner 每日跑，写入 D1） | 在网页上从一句话创意走完一篇 1–3 万字短故事，结果按段存为 R2 的 md；每日自动抓到榜单数据 | 2–3 周 |
+| **P1** | 书库（标签筛选、搜索）、章节阅读和编辑完善；**数据面板第一版**（标签趋势、热点简报） | 面板能看标签热度曲线 | 2 周 |
 | **P2** | 选题卡（关联热点证据）；扩展数据源（七猫、起点、晋江、优书网、短剧榜）；标签映射；机会象限；周报；**套路库：LLM 冷启动 + 优书网/龙空/贴吧/B 站讨论抽取** | 开新书时自动生成带数据证据的选题卡；套路库每个条目都有来源证据 | 2–3 周 |
 | **P3** | 人物卡页面 + 关系图 + 立绘生成；Memory 四层 + 写后更新 | 连续生成 10 章，人设和情节前后一致；状态 diff 在网页上确认 | 2–3 周 |
 | **P4** | 审稿 agent、去 AI 味、导出（txt/epub）、发布后表现回填与复盘 | 持续迭代 | — |
 
-优先级：**采集要尽早开始**，历史数据需要时间积累，晚一天开始就少一天趋势数据，所以放进 P0。P0 同时产出短故事验证写作流程。
+优先级：**采集要尽早开始**，历史数据需要时间积累，晚一天开始就少一天趋势数据，所以放进 P0。P0 同时产出短故事验证写作流程。P0 内部顺序：先搭 Worker/D1/R2 骨架和 Runner 任务通路，再做短故事工作台页面；采集器可以先于网页上线，数据先写进 D1。
 
-### P0 短故事生成流程
+### P0 创意池
+
+开书的第一步不是空白输入框，而是**创意池**：AI 给一批候选创意让你挑，你也可以自己粘贴。
+
+**创意来源**：
+
+| 来源 | 说明 |
+|---|---|
+| AI 推荐 | 按你选的标签（或者"当前最热的标签组合"）一次生成 10 个候选。P0 阶段榜单数据还少，先根据标签和套路库生成；P2 有了热度数据后，每条都附带热度证据 |
+| 自己粘贴 | 粘贴一句话、一段梗概，或者一段灵感笔记都行；AI 自动整理成标准格式并补上标签，原文保留 |
+| 基于已有创意变体 | 对某个候选点"换个角度"，生成 3–5 个变体（换反转、换人设、换结局） |
+| 周报推荐（P2 起） | 每周的选题建议自动进创意池 |
+
+**每条创意的格式**：
+
+```yaml
+title: 替嫁三年，我递上和离书
+logline: 替嫡姐冲喜嫁入侯府的庶女，在侯爷白月光回京当天递上和离书，并当众揭开当年救他的人是自己
+tags: [女频, 短故事, 古言, 追妻火葬场, 替嫁]
+hook: 开篇当众甩和离书
+twist: 救命恩人身份互换；女主身中旧毒命不久矣
+ending: 女主不回头（反套路）
+source: ai | pasted | variant | weekly_report
+heat_evidence: …           # P2 起自动附上
+status: 候选 | 收藏 | 已开书 | 放弃
+```
+
+**网页操作**：卡片列表，可以按标签筛选；每条可以**收藏、编辑、要变体、放弃、开书**。点"开书"就带着这条创意进入下面的流程，并自动生成选题卡。放弃的创意也保留，避免重复推荐。
+
+D1 新增表 `idea(id, title, logline, tags, hook, twist, ending, source, raw_text, heat_evidence_json, status, book_id, created_at)`。
+
+### P0 短故事生成流程（网页上逐步操作）
 
 ```
-一句话创意 + 题材标签
+创意池里选一条（AI 推荐的 / 自己粘贴的）+ 题材标签
   → 人物卡（主角/对手/关键配角，各含动机与反差）+ 关系
   → 情节节拍表（开篇钩子 → 冲突升级 → 反转 ×1~2 → 高潮 → 结局/爽点回收）
   → 分段生成正文（每段 2000–4000 字，携带节拍表与前文摘要）
