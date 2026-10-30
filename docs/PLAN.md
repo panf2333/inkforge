@@ -678,5 +678,6 @@ D1 新增表 `idea(id, title, logline, tags, hook, twist, ending, source, raw_te
 - [x] 模型评测模块（见 2.5），试跑结果在 `docs/benchmarks/2026-10-29-pilot/`
 - [ ] Google Drive 归档目录：`gdrive:InkForge/`（见 4.6），待确认后创建
 - [ ] 实测 `agy` 的 `generate_image`：输出方式和额度
-- [ ] Cloudflare 账号与域名；是否用 Cloudflare Access
+- [ ] 正文生成字数偏多（目标约 3000 字，实测 4000–6300 字），需要调提示词或在节拍表里收紧每段目标
+- [x] Cloudflare 个人账号 + `ink.clarkpf.top`，Cloudflare Access 邮箱验证码登录（2026-10-30 上线）
 - [ ] `library/` 放在主仓库还是单独的私有仓库
