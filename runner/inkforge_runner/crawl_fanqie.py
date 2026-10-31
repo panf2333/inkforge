@@ -5,6 +5,8 @@ font; we do not decode it (PLAN 4.5.1). From the ranking page we keep only the
 plain-text fields (rank, book id, reader count, status, category). Book
 metadata (title, author, word count, intro, tags) comes from the plain-text
 JSON embedded in each book's own page, fetched once per new book and cached.
+When throttled we wait BACKOFF and retry the same page, so runs are slow but
+complete.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import os
 import random
 import re
 import time
+import urllib.error
 import urllib.request
 
 log = logging.getLogger("inkforge.crawl.fanqie")
@@ -32,10 +35,89 @@ ITEM = re.compile(r'<div class="rank-book-item">(.*?)(?=<div class="rank-book-it
 STATS_DATE = re.compile(r"统计时间截止至(?:<!-- -->)?\s*(\d{2})-(\d{2})")
 
 
+# Politeness limits. We are a single reader of public pages and would rather
+# take all afternoon than look like load. We fetch in small batches and rest
+# between them on our own, without waiting to be told off. If the site still
+# refuses or strips a response, we go quiet for a while and retry the same
+# page, so the day's data still ends up complete.
+LIST_DELAY = (20.0, 40.0)  # seconds between ranking pages
+BOOK_DELAY = (30.0, 60.0)  # seconds between book pages
+BATCH_SIZE = 30  # requests per batch
+BATCH_REST = (30 * 60.0, 45 * 60.0)  # seconds to rest between batches
+BACKOFF = (45 * 60.0, 60 * 60.0)  # seconds to wait if throttled anyway
+MAX_ATTEMPTS = 4  # per page; a page that keeps failing after 3 waits is skipped
+RUN_HOURS = 20.0  # give up on whatever is left so tomorrow's run starts clean
+
+
+class Throttled(Exception):
+    """The site is refusing or stripping responses."""
+
+
+class OutOfTime(Exception):
+    """The run passed RUN_HOURS; leave the rest for tomorrow."""
+
+
+class Patience:
+    """Fetch a page, waiting out throttling and retrying the same page."""
+
+    def __init__(
+        self,
+        hours: float = RUN_HOURS,
+        backoff: tuple[float, float] = BACKOFF,
+        batch: int = BATCH_SIZE,
+        rest: tuple[float, float] = BATCH_REST,
+        sleep=time.sleep,
+    ):
+        self.deadline = time.monotonic() + hours * 3600
+        self.backoff, self.batch, self.rest = backoff, batch, rest
+        self.sleep = sleep
+        self.waits = 0  # throttled waits
+        self.rests = 0  # planned rests between batches
+        self.requests = 0
+
+    def _pace(self):
+        """Rest on our own after every `batch` requests."""
+        if self.requests and self.requests % self.batch == 0:
+            wait = random.uniform(*self.rest)
+            if time.monotonic() + wait > self.deadline:
+                raise OutOfTime("batch rest")
+            self.rests += 1
+            log.info("fanqie: %d requests so far; resting %d min", self.requests, wait // 60)
+            self.sleep(wait)
+        self.requests += 1
+
+    def get(self, path: str, ok) -> str | None:
+        """Return the page once `ok(page)` holds; None if it keeps failing."""
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            self._pace()
+            try:
+                page = fetch(path)
+                if ok(page):
+                    return page
+                why = "response without data"
+            except Throttled as e:
+                why = str(e)
+            if attempt == MAX_ATTEMPTS:
+                log.warning("fanqie %s: still failing after %d tries (%s); skipping", path, attempt, why)
+                return None
+            wait = random.uniform(*self.backoff)
+            if time.monotonic() + wait > self.deadline:
+                raise OutOfTime(path)
+            self.waits += 1
+            log.info("fanqie %s: %s; waiting %d min before retrying", path, why, wait // 60)
+            self.sleep(wait)
+        return None
+
+
 def fetch(path: str) -> str:
     req = urllib.request.Request(BASE + path, headers={"User-Agent": UA, "Accept-Language": "zh-CN"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return resp.read().decode("utf-8", "replace")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 429, 503):
+            raise Throttled(f"HTTP {e.code} on {path}") from e
+        raise
 
 
 def plain(s: str | None) -> str | None:
@@ -65,7 +147,7 @@ def stats_date(page: str, today: dt.date) -> str:
     return d.isoformat()
 
 
-CACHE_TTL_DAYS = 7
+CACHE_TTL_DAYS = 30  # title/author/intro rarely change; refetch monthly
 
 
 def _json_field(page: str, key: str):
@@ -100,8 +182,11 @@ def parse_book_page(page: str) -> dict:
 class BookCache:
     """book id -> metadata, kept on disk so each book page is fetched rarely."""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, patience: Patience | None = None):
         self.path = path
+        self.patience = patience or Patience()
+        self.fetched = 0
+        self.failed = 0
         try:
             with open(path, encoding="utf-8") as f:
                 self.data = json.load(f)
@@ -113,8 +198,15 @@ class BookCache:
         if hit and (today - dt.date.fromisoformat(hit["fetched"])).days < CACHE_TTL_DAYS:
             return hit["meta"]
         time.sleep(random.uniform(*delay))
-        meta = parse_book_page(fetch(f"/page/{book_id}"))
+        # A page without bookName means we are being throttled; never cache it.
+        page = self.patience.get(f"/page/{book_id}", lambda p: bool(parse_book_page(p).get("title")))
+        if page is None:
+            self.failed += 1
+            return hit["meta"] if hit else {}  # stale is still better than nothing
+        meta = parse_book_page(page)
         self.data[book_id] = {"fetched": today.isoformat(), "meta": meta}
+        self.fetched += 1
+        self.save()  # a long run may be interrupted; keep what we have
         return meta
 
     def save(self):
@@ -148,32 +240,45 @@ def parse_items(page: str) -> list[dict]:
     return items
 
 
-def crawl(ingest, cache_path: str, today: dt.date | None = None, delay: tuple[float, float] = (3, 7), limit: int | None = None) -> dict:
+def crawl(
+    ingest,
+    cache_path: str,
+    today: dt.date | None = None,
+    delay: tuple[float, float] = LIST_DELAY,
+    book_delay: tuple[float, float] = BOOK_DELAY,
+    limit: int | None = None,
+    patience: Patience | None = None,
+) -> dict:
     """Fetch every category page and hand each list to `ingest(batch)`."""
     today = today or dt.date.today()
-    cache = BookCache(cache_path)
-    nav = fetch("/rank")
+    patience = patience or Patience()
+    cache = BookCache(cache_path, patience)
+    summary = {"ok": 0, "rejected": 0, "error": 0, "skipped": 0}
+    try:
+        nav = patience.get("/rank", lambda p: bool(NAV.search(p)))
+    except OutOfTime:
+        nav = None
+    if nav is None:
+        log.warning("fanqie: ranking index unavailable; skipping today")
+        return {**summary, "skipped": -1}
     lists = sorted(set(NAV.findall(nav)), key=lambda x: (x[0], x[1], int(x[2])))
-    log.info("fanqie: %d lists", len(lists))
-    summary = {"ok": 0, "rejected": 0, "error": 0}
-    for gender, kind, cat, name in lists[:limit]:
+    todo = lists[:limit]
+    log.info("fanqie: %d lists", len(todo))
+    for n, (gender, kind, cat, name) in enumerate(todo):
         time.sleep(random.uniform(*delay))
         path = f"/rank/{gender}_{kind}_{cat}"
         try:
-            page = fetch(path)
+            page = patience.get(path, lambda p: bool(parse_items(p)))
+            if page is None:
+                summary["error"] += 1
+                continue
             items = parse_items(page)
             for it in items:
-                try:
-                    meta = cache.get(it["platform_book_id"], today, delay)
-                except Exception as e:  # noqa: BLE001
-                    log.warning("fanqie book %s: %s", it["platform_book_id"], e)
-                    meta = {}
-                for k, v in meta.items():
+                for k, v in cache.get(it["platform_book_id"], today, book_delay).items():
                     if v:
                         it[k] = v
                 it["channel"] = GENDER.get(gender)
                 it["category"] = plain(name)
-            cache.save()
             res = ingest(
                 {
                     "platform": "番茄",
@@ -184,9 +289,15 @@ def crawl(ingest, cache_path: str, today: dt.date | None = None, delay: tuple[fl
                 }
             )
             summary["ok" if res and res.get("ok") else "rejected"] += 1
+        except OutOfTime:
+            summary["skipped"] = len(todo) - n
+            log.warning("fanqie: run hit its %.0fh limit; %d lists left for tomorrow", RUN_HOURS, summary["skipped"])
+            break
         except Exception as e:  # noqa: BLE001 - one bad page must not stop the run
             summary["error"] += 1
             log.warning("fanqie %s failed: %s", path, e)
+    summary.update(book_fetches=cache.fetched, book_failed=cache.failed, waits=patience.waits, rests=patience.rests, requests=patience.requests)
+    cache.save()
     log.info("fanqie done: %s", summary)
     return summary
 
