@@ -101,10 +101,10 @@ export default function ResearchPage() {
         <div className="stats">
           <div className="stat">
             <b>
-              {lists.length}
-              {okN + badN > 0 && <small> / {okN + badN}</small>}
+              {okN}
+              <small> / {Math.max(lists.length, okN + badN)}</small>
             </b>
-            <span>个榜单有数据</span>
+            <span>个榜单已更新到 {md(latest)}</span>
           </div>
           <div className="stat">
             <b>{ov.data.ext_books}</b>
@@ -119,6 +119,10 @@ export default function ResearchPage() {
             <span>最新榜单日期</span>
           </div>
         </div>
+      )}
+
+      {ov.data && badN === 0 && lists.length > 0 && countBy("男频") === 0 && (
+        <div className="notice">男频榜单还没有数据，今天的采集正在进行（先抓女频再抓男频），抓到后会自动出现。</div>
       )}
 
       {badN > 0 && (
