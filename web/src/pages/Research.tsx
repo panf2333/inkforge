@@ -124,7 +124,7 @@ export default function ResearchPage() {
       {badN > 0 && (
         <div className="notice">
           {md(latest)} 有 {badN} 个榜单没抓全
-          {countBy("男频") === 0 ? "（男频全部缺失）" : ""}。爬虫正在放慢速度分批补抓，补齐后这里会自动出现。
+          {countBy("男频") === 0 ? "（男频全部缺失）" : ""}。爬虫正在放慢速度分批补抓，补齐后这里会自动出现。暂缺书名的书先显示“书名待补”，排名和在读人数照常更新。
         </div>
       )}
 
@@ -247,11 +247,11 @@ function RankList({ list }: { list: string }) {
             <div className="rankbody">
               <div className="ranktitle">
                 {it.url ? (
-                  <a href={it.url} target="_blank" rel="noreferrer">
-                    {it.title}
+                  <a href={it.url} target="_blank" rel="noreferrer" className={it.title ? "" : "muted"}>
+                    {it.title || "书名待补"}
                   </a>
                 ) : (
-                  it.title
+                  it.title || "书名待补"
                 )}
                 {it.author && <span className="muted sm"> · {it.author}</span>}
               </div>

@@ -146,10 +146,19 @@ class CrawlScheduler(threading.Thread):
             now = dt.datetime.now(CST)
             state = self._state()
             today = now.date().isoformat()
-            if now.time() >= self.at and state.get("fanqie_last") != today:
+            # Daily after `at`; "crawl_now": true in state.json asks for one run right away.
+            if (now.time() >= self.at and state.get("fanqie_last") != today) or state.get("crawl_now"):
                 try:
-                    crawl_fanqie.crawl(self.api.ingest, self.cache_path, today=now.date())
-                    state["fanqie_last"] = today
+                    # Stop filling in books half an hour before the next day's run.
+                    nxt = dt.datetime.combine(now.date(), self.at, tzinfo=CST)
+                    if nxt <= now:
+                        nxt += dt.timedelta(days=1)
+                    hours = (nxt - now).total_seconds() / 3600 - 0.5
+                    crawl_fanqie.crawl(self.api.ingest, self.cache_path, today=now.date(), patience=crawl_fanqie.Patience(hours=hours))
+                    state = self._state()
+                    if now.time() >= self.at:
+                        state["fanqie_last"] = today
+                    state.pop("crawl_now", None)
                     self._save(state)
                 except Exception:  # noqa: BLE001
                     log.exception("fanqie crawl failed; retrying in an hour")

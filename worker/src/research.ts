@@ -37,7 +37,9 @@ function clean(v: string | undefined): string | null {
 export async function ingestRanking(env: Env, batch: RankBatch) {
   const t = now();
   const minItems = batch.min_items ?? 15;
-  const valid = batch.items.filter((i) => i.rank > 0 && clean(i.platform_book_id) && clean(i.title));
+  // Titles come from each book's own page, which the crawler may fetch later;
+  // a ranked book id is enough to store the rank and reader count now.
+  const valid = batch.items.filter((i) => i.rank > 0 && clean(i.platform_book_id));
   const log = (status: string, message: string, count: number) =>
     env.DB.prepare(
       "INSERT INTO crawl_run (platform, list_name, date, status, item_count, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -59,13 +61,13 @@ export async function ingestRanking(env: Env, batch: RankBatch) {
         `INSERT INTO ext_book (platform, platform_book_id, title, author, channel, category, intro, url, first_seen)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (platform, platform_book_id) DO UPDATE SET
-           title = excluded.title, author = COALESCE(excluded.author, author),
+           title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE title END, author = COALESCE(excluded.author, author),
            channel = COALESCE(excluded.channel, channel), category = COALESCE(excluded.category, category),
            intro = COALESCE(excluded.intro, intro), url = COALESCE(excluded.url, url)`,
       ).bind(
         batch.platform,
         i.platform_book_id,
-        clean(i.title),
+        clean(i.title) ?? "",
         clean(i.author) ?? "",
         clean(i.channel),
         clean(i.category),
