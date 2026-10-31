@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { api, JOB_LABEL, type Job } from "../api";
 import { Empty, ErrorLine, fmtTime } from "../components";
 import { useAsync } from "../hooks";
@@ -9,22 +10,51 @@ interface UsageRow {
   tokens_in: number;
   tokens_out: number;
   avg_latency_ms: number;
+  cost_usd: number;
+  priced: boolean;
+  price_in: number | null; // USD per million tokens, today's rate
+  price_out: number | null;
 }
 
+interface Usage {
+  days: number;
+  rows: UsageRow[];
+  total_usd: number;
+  unpriced: string[];
+}
+
+const usd = (n: number) => (n >= 1 ? `$${n.toFixed(2)}` : `$${n.toFixed(3)}`);
+
 export default function UsagePage() {
-  const usage = useAsync(() => api.get<UsageRow[]>("/stats/usage"), []);
+  const [days, setDays] = useState(7);
+  const usage = useAsync(() => api.get<Usage>(`/stats/usage?days=${days}`), [days]);
+  const rows = usage.data?.rows;
   const jobs = useAsync(() => api.get<Job[]>("/jobs"), []);
   return (
     <div className="page">
       <header className="pagehead">
         <h1>任务与用量</h1>
-        <p className="sub">近 7 天各模型的调用次数和 token，以及最近的生成任务。</p>
+        <p className="sub">各模型的调用次数、token 和按官方 API 单价折算的费用，以及最近的生成任务。</p>
       </header>
       <ErrorLine error={usage.error ?? jobs.error} />
       <section className="panel">
-        <h2>模型用量（7 天）</h2>
-        {usage.data?.length === 0 && <Empty>还没有调用记录。</Empty>}
-        {!!usage.data?.length && (
+        <div className="row wrap">
+          <h2>模型用量</h2>
+          <div className="row">
+            {[7, 30, 90].map((d) => (
+              <button key={d} className={`chip ${d === days ? "on" : ""}`} onClick={() => setDays(d)}>
+                {d} 天
+              </button>
+            ))}
+          </div>
+          {usage.data && (
+            <span className="muted">
+              合计 <strong>{usd(usage.data.total_usd)}</strong>
+            </span>
+          )}
+        </div>
+        {rows?.length === 0 && <Empty>这段时间没有调用记录。</Empty>}
+        {!!rows?.length && (
           <div className="tablewrap">
             <table className="table">
               <thead>
@@ -35,10 +65,12 @@ export default function UsagePage() {
                   <th>输入 token</th>
                   <th>输出 token</th>
                   <th>平均耗时</th>
+                  <th>单价（输入 / 输出，每百万 token）</th>
+                  <th>费用</th>
                 </tr>
               </thead>
               <tbody>
-                {usage.data.map((r) => (
+                {rows.map((r) => (
                   <tr key={r.model + r.task}>
                     <td>{r.model}</td>
                     <td>{JOB_LABEL[r.task] ?? r.task}</td>
@@ -46,12 +78,18 @@ export default function UsagePage() {
                     <td>{(r.tokens_in ?? 0).toLocaleString()}</td>
                     <td>{(r.tokens_out ?? 0).toLocaleString()}</td>
                     <td>{r.avg_latency_ms ? `${(r.avg_latency_ms / 1000).toFixed(1)}s` : "—"}</td>
+                    <td className="muted">{r.price_in == null ? "未定价" : `$${r.price_in} / $${r.price_out}`}</td>
+                    <td>{r.priced ? usd(r.cost_usd) : <span className="muted">—</span>}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
         )}
+        <p className="muted sm">
+          费用按调用当天的官方 API 单价折算，单价列显示的是今天的价格。通过 agy 订阅额度调用时不会按 token 计费，这里只用来对比模型和任务的花费。
+          {!!usage.data?.unpriced.length && ` 未定价模型：${usage.data.unpriced.join("、")}（不计入合计）。`}
+        </p>
       </section>
       <section className="panel">
         <h2>最近任务</h2>

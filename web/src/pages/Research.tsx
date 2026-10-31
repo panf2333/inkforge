@@ -3,8 +3,19 @@ import { api } from "../api";
 import { Empty, ErrorLine, fmtTime } from "../components";
 import { useAsync } from "../hooks";
 
+interface Run {
+  platform: string;
+  list_name: string;
+  date: string;
+  status: string;
+  item_count: number;
+  message: string | null;
+  created_at: number;
+}
+
 interface Overview {
-  runs: { platform: string; list_name: string; date: string; status: string; item_count: number; message: string; created_at: number }[];
+  runs: Run[];
+  run_summary: { date: string; status: string; n: number }[];
   lists: { platform: string; list_name: string; latest: string; days: number }[];
   ext_books: number;
 }
@@ -19,222 +30,297 @@ interface RankItem {
   url: string | null;
   word_count: number | null;
   readers: number | null;
+  status: string | null;
+  prev_rank: number | null;
+  prev_date: string | null;
   best_rank: number;
   days_on_list: number;
 }
 
+interface GroupStats {
+  date: string | null;
+  prev_date: string | null;
+  rows: { list_name: string; category: string; books: number; readers: number | null; prev_readers: number | null }[];
+}
+
+const CHANNELS = ["女频", "男频"] as const;
+const KINDS = ["阅读榜", "新书榜"] as const;
+const PLATFORM = "番茄";
+
+// "女频阅读榜·古言脑洞" -> { channel: "女频", kind: "阅读榜", category: "古言脑洞" }
+function parseList(name: string) {
+  const [group, category = ""] = name.split("·");
+  return { group, channel: group.slice(0, 2), kind: group.slice(2), category };
+}
+
+const wan = (n: number | null | undefined) => (n == null ? "—" : n >= 1e8 ? `${(n / 1e8).toFixed(2)}亿` : n >= 1e4 ? `${(n / 1e4).toFixed(1)}万` : `${n}`);
+const md = (d: string | null | undefined) => (d ? d.slice(5).replace("-", "/") : "");
+
 export default function ResearchPage() {
   const ov = useAsync(() => api.get<Overview>("/research/overview"), []);
-  const [sel, setSel] = useState<{ platform: string; list: string } | null>(null);
+  const [channel, setChannel] = useState<string>("女频");
+  const [kind, setKind] = useState<string>("阅读榜");
+  const [category, setCategory] = useState<string | null>(null);
+
+  const lists = useMemo(() => (ov.data?.lists ?? []).filter((l) => l.platform === PLATFORM).map((l) => ({ ...l, ...parseList(l.list_name) })), [ov.data]);
+  const countBy = (ch: string, k?: string) => lists.filter((l) => l.channel === ch && (!k || l.kind === k)).length;
+  const categories = lists.filter((l) => l.channel === channel && l.kind === kind);
+  const group = `${channel}${kind}`;
+
+  // Keep the selection valid when the channel or list type changes.
   useEffect(() => {
-    if (!sel && ov.data?.lists.length) setSel({ platform: ov.data.lists[0].platform, list: ov.data.lists[0].list_name });
-  }, [ov.data, sel]);
+    if (!lists.length) return;
+    if (!countBy(channel)) {
+      const other = CHANNELS.find((c) => countBy(c));
+      if (other) setChannel(other);
+      return;
+    }
+    if (!countBy(channel, kind)) {
+      const k = KINDS.find((k) => countBy(channel, k));
+      if (k) setKind(k);
+      return;
+    }
+    if (!category || !categories.some((c) => c.category === category)) setCategory(categories[0]?.category ?? null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lists, channel, kind, category]);
+
+  const latest = ov.data?.run_summary[0]?.date;
+  const latestRuns = (ov.data?.run_summary ?? []).filter((r) => r.date === latest);
+  const okN = latestRuns.find((r) => r.status === "ok")?.n ?? 0;
+  const badN = latestRuns.filter((r) => r.status !== "ok").reduce((s, r) => s + r.n, 0);
 
   return (
-    <div className="page">
+    <div className="page research">
       <header className="pagehead">
         <h1>调研</h1>
-        <p className="sub">每天自动抓取公开榜单的元数据（不抓正文），积累趋势。</p>
+        <p className="sub">每天自动抓取番茄公开榜单的元数据（不抓正文），看各分类的热度和书的排名变化。</p>
       </header>
       <ErrorLine error={ov.error} />
+
       {ov.data && (
         <div className="stats">
           <div className="stat">
-            <b>{ov.data.lists.length}</b>
-            <span>个榜单</span>
+            <b>
+              {lists.length}
+              {okN + badN > 0 && <small> / {okN + badN}</small>}
+            </b>
+            <span>个榜单有数据</span>
           </div>
           <div className="stat">
             <b>{ov.data.ext_books}</b>
             <span>本书在库</span>
           </div>
           <div className="stat">
-            <b>{Math.max(0, ...ov.data.lists.map((l) => l.days))}</b>
+            <b>{Math.max(0, ...lists.map((l) => l.days))}</b>
             <span>天数据</span>
+          </div>
+          <div className="stat">
+            <b>{md(latest) || "—"}</b>
+            <span>最新榜单日期</span>
           </div>
         </div>
       )}
-      {ov.data && ov.data.lists.length === 0 && <Empty>还没有榜单数据。本机 Runner 的采集任务每天会自动跑一次。</Empty>}
 
-      {ov.data && ov.data.lists.length > 0 && (
-        <>
-          <div className="toolbar">
-            <select
-              value={sel ? `${sel.platform}|${sel.list}` : ""}
-              onChange={(e) => {
-                const [platform, list] = e.target.value.split("|");
-                setSel({ platform, list });
-              }}
-            >
-              {groupLists(ov.data.lists).map(([group, lists]) => (
-                <optgroup key={group} label={group}>
-                  {lists.map((l) => (
-                    <option key={l.list_name} value={`${l.platform}|${l.list_name}`}>
-                      {l.list_name.split("·").pop()}（{l.days} 天）
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
-          </div>
-          {sel && <CategoryHeat platform={sel.platform} />}
-          {sel && <RankTable platform={sel.platform} list={sel.list} />}
-        </>
+      {badN > 0 && (
+        <div className="notice">
+          {md(latest)} 有 {badN} 个榜单没抓全
+          {countBy("男频") === 0 ? "（男频全部缺失）" : ""}。爬虫正在放慢速度分批补抓，补齐后这里会自动出现。
+        </div>
       )}
 
-      {ov.data && ov.data.runs.length > 0 && (
-        <section className="panel">
-          <h2>最近采集</h2>
-          <table className="table">
-            <thead>
-              <tr>
-                <th>时间</th>
-                <th>榜单</th>
-                <th>日期</th>
-                <th>结果</th>
-                <th>条目</th>
-              </tr>
-            </thead>
-            <tbody>
-              {ov.data.runs.map((r, i) => (
-                <tr key={i}>
-                  <td>{fmtTime(r.created_at)}</td>
-                  <td>
-                    {r.platform} · {r.list_name}
-                  </td>
-                  <td>{r.date}</td>
-                  <td className={r.status === "ok" ? "ok" : "error"}>{r.status === "ok" ? "成功" : `${r.status} ${r.message ?? ""}`}</td>
-                  <td>{r.item_count}</td>
-                </tr>
+      {ov.data && lists.length === 0 && <Empty>还没有榜单数据。本机 Runner 的采集任务每天会自动跑一次。</Empty>}
+
+      {lists.length > 0 && (
+        <section className="panel picker">
+          <div className="picker-row">
+            <div className="seg" role="tablist" aria-label="频道">
+              {CHANNELS.map((c) => (
+                <button key={c} role="tab" aria-selected={c === channel} className={c === channel ? "on" : ""} disabled={!countBy(c)} onClick={() => setChannel(c)}>
+                  {c}
+                  <small>{countBy(c) || "补抓中"}</small>
+                </button>
               ))}
-            </tbody>
-          </table>
+            </div>
+            <div className="seg" role="tablist" aria-label="榜单类型">
+              {KINDS.map((k) => (
+                <button key={k} role="tab" aria-selected={k === kind} className={k === kind ? "on" : ""} disabled={!countBy(channel, k)} onClick={() => setKind(k)}>
+                  {k}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="catchips">
+            {categories.map((c) => (
+              <button key={c.list_name} className={`chip ${c.category === category ? "on" : ""}`} onClick={() => setCategory(c.category)}>
+                {c.category}
+              </button>
+            ))}
+          </div>
         </section>
       )}
+
+      {categories.length > 0 && (
+        <div className="research-grid">
+          <GroupChart group={group} selected={category} onSelect={setCategory} />
+          {category && <RankList list={`${group}·${category}`} />}
+        </div>
+      )}
+
+      {ov.data && ov.data.runs.length > 0 && <CrawlLog overview={ov.data} />}
     </div>
   );
 }
 
-// "番茄 · 女频阅读榜" -> its category lists.
-function groupLists(lists: Overview["lists"]) {
-  const groups = new Map<string, Overview["lists"]>();
-  for (const l of lists) {
-    const key = `${l.platform} · ${l.list_name.split("·")[0]}`;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key)!.push(l);
-  }
-  return [...groups];
-}
-
-function RankTable({ platform, list }: { platform: string; list: string }) {
-  const data = useAsync(
-    () => api.get<{ date: string; items: RankItem[] }>(`/research/ranks?platform=${encodeURIComponent(platform)}&list=${encodeURIComponent(list)}`),
-    [platform, list],
-  );
-  if (!data.data) return null;
+function GroupChart({ group, selected, onSelect }: { group: string; selected: string | null; onSelect: (c: string) => void }) {
+  const data = useAsync(() => api.get<GroupStats>(`/research/groups?platform=${encodeURIComponent(PLATFORM)}&group=${encodeURIComponent(group)}`), [group]);
+  const rows = data.data?.rows ?? [];
+  const max = Math.max(1, ...rows.map((r) => r.readers ?? 0));
   return (
     <section className="panel">
-      <h2>
-        {platform} · {list} <span className="muted sm">{data.data.date}</span>
-      </h2>
-      <div className="tablewrap">
-        <table className="table">
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>书名</th>
-              <th>分类</th>
-              <th>字数</th>
-              <th>在读</th>
-              <th>最高名次</th>
-              <th>在榜天数</th>
-            </tr>
-          </thead>
-          <tbody>
-            {data.data.items.map((it) => (
-              <tr key={it.rank}>
-                <td>{it.rank}</td>
-                <td>
-                  {it.url ? (
-                    <a href={it.url} target="_blank" rel="noreferrer">
-                      {it.title}
-                    </a>
-                  ) : (
-                    it.title
-                  )}
-                  <div className="muted sm clamp">{it.intro}</div>
-                </td>
-                <td>{it.category}</td>
-                <td>{it.word_count ? `${(it.word_count / 10000).toFixed(1)}万` : "—"}</td>
-                <td>{it.readers ? `${(it.readers / 10000).toFixed(1)}万` : "—"}</td>
-                <td>{it.best_rank}</td>
-                <td>{it.days_on_list}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      <div className="panelhead">
+        <h2>{group} · 分类热度</h2>
+        <span className="muted sm">
+          各分类前 {rows[0]?.books ?? 10} 本的在读人数合计 · {md(data.data?.date)}
+          {data.data?.prev_date && ` 对比 ${md(data.data.prev_date)}`}
+        </span>
       </div>
+      <ErrorLine error={data.error} />
+      <ol className="bars">
+        {rows.map((r) => {
+          const delta = r.prev_readers ? ((r.readers ?? 0) - r.prev_readers) / r.prev_readers : null;
+          return (
+            <li key={r.list_name}>
+              <button
+                className={r.category === selected ? "on" : ""}
+                onClick={() => onSelect(r.category)}
+                title={`${r.category}：在读 ${wan(r.readers)}${r.prev_readers ? `，前一天 ${wan(r.prev_readers)}` : ""}`}
+              >
+                <span className="bar-label">{r.category}</span>
+                <span className="bar-track">
+                  <span className="bar-fill" style={{ width: `${((r.readers ?? 0) / max) * 100}%` }} />
+                </span>
+                <span className="bar-value">{wan(r.readers)}</span>
+                <span className={`bar-delta ${delta == null ? "" : delta > 0.0005 ? "up" : delta < -0.0005 ? "down" : ""}`}>
+                  {delta == null ? "" : `${delta > 0 ? "▲" : delta < 0 ? "▼" : ""}${Math.abs(delta * 100).toFixed(1)}%`}
+                </span>
+              </button>
+            </li>
+          );
+        })}
+      </ol>
     </section>
   );
 }
 
-const PALETTE = ["#6fa8ff", "#b48cff", "#5fd4c4", "#ffc66b", "#ff8fa3", "#9be37a"];
+function RankChange({ it }: { it: RankItem }) {
+  if (!it.prev_date) return <span className="chg" />;
+  if (it.prev_rank == null) return <span className="chg new">新</span>;
+  const d = it.prev_rank - it.rank;
+  if (d === 0) return <span className="chg same">–</span>;
+  return <span className={`chg ${d > 0 ? "up" : "down"}`}>{d > 0 ? `▲${d}` : `▼${-d}`}</span>;
+}
 
-// Rank-weighted heat per category over the last 30 days, top six categories.
-function CategoryHeat({ platform }: { platform: string }) {
-  const data = useAsync(() => api.get<{ category: string; date: string; h: number }[]>(`/research/categories?platform=${encodeURIComponent(platform)}`), [platform]);
-  const chart = useMemo(() => {
-    const rows = data.data ?? [];
-    const dates = [...new Set(rows.map((r) => r.date))].sort();
-    const totals = new Map<string, number>();
-    for (const r of rows) totals.set(r.category, (totals.get(r.category) ?? 0) + r.h);
-    const top = [...totals].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([c]) => c);
-    const max = Math.max(1, ...rows.filter((r) => top.includes(r.category)).map((r) => r.h));
-    return { dates, top, max, rows };
-  }, [data.data]);
-  if (!data.data?.length) return null;
-  const { dates, top, max, rows } = chart;
-  const W = 720;
-  const H = 220;
-  const P = 32;
-  const x = (d: string) => (dates.length === 1 ? W / 2 : P + ((W - 2 * P) * dates.indexOf(d)) / (dates.length - 1));
-  const y = (h: number) => H - P - ((H - 2 * P) * h) / max;
+function RankList({ list }: { list: string }) {
+  const data = useAsync(
+    () => api.get<{ date: string; items: RankItem[] }>(`/research/ranks?platform=${encodeURIComponent(PLATFORM)}&list=${encodeURIComponent(list)}`),
+    [list],
+  );
+  const { category, group } = parseList(list);
+  const prev = data.data?.items[0]?.prev_date;
   return (
     <section className="panel">
-      <h2>分类热度（近 30 天，按排名加权）</h2>
-      {dates.length < 2 && <p className="muted">目前只有 {dates.length} 天数据，积累几天后会形成趋势线。</p>}
-      <svg viewBox={`0 0 ${W} ${H}`} className="chart" role="img" aria-label="分类热度趋势">
-        <line x1={P} x2={W - P} y1={H - P} y2={H - P} className="axis" />
-        {dates.map((d, i) =>
-          i % Math.ceil(dates.length / 6) === 0 ? (
-            <text key={d} x={x(d)} y={H - 10} textAnchor="middle" className="ticklabel">
-              {d.slice(5)}
-            </text>
-          ) : null,
-        )}
-        {top.map((cat, i) => {
-          const pts = rows.filter((r) => r.category === cat).sort((a, b) => a.date.localeCompare(b.date));
-          return (
-            <g key={cat}>
-              <polyline points={pts.map((p) => `${x(p.date)},${y(p.h)}`).join(" ")} fill="none" stroke={PALETTE[i]} strokeWidth={2} />
-              {pts.map((p) => (
-                <circle key={p.date} cx={x(p.date)} cy={y(p.h)} r={3} fill={PALETTE[i]}>
-                  <title>
-                    {cat} {p.date}：{p.h.toFixed(2)}
-                  </title>
-                </circle>
-              ))}
-            </g>
-          );
-        })}
-      </svg>
-      <div className="legend">
-        {top.map((c, i) => (
-          <span key={c}>
-            <i style={{ background: PALETTE[i] }} />
-            {c}
-          </span>
+      <div className="panelhead">
+        <h2>
+          {category} <span className="muted">· {group}</span>
+        </h2>
+        <span className="muted sm">
+          {md(data.data?.date)}
+          {prev && ` · 排名变化对比 ${md(prev)}`}
+        </span>
+      </div>
+      <ErrorLine error={data.error} />
+      <ol className="ranklist">
+        {(data.data?.items ?? []).map((it) => (
+          <li key={it.rank}>
+            <div className={`rankno ${it.rank <= 3 ? "top" : ""}`}>{it.rank}</div>
+            <RankChange it={it} />
+            <div className="rankbody">
+              <div className="ranktitle">
+                {it.url ? (
+                  <a href={it.url} target="_blank" rel="noreferrer">
+                    {it.title}
+                  </a>
+                ) : (
+                  it.title
+                )}
+                {it.author && <span className="muted sm"> · {it.author}</span>}
+              </div>
+              {it.intro && <div className="muted sm clamp">{it.intro}</div>}
+              <div className="rankmeta">
+                <span>
+                  在读 <b>{wan(it.readers)}</b>
+                </span>
+                <span>
+                  字数 <b>{wan(it.word_count)}</b>
+                </span>
+                {it.status && <span>{it.status}</span>}
+                <span>
+                  最高第 <b>{it.best_rank}</b> 名
+                </span>
+                <span>
+                  在榜 <b>{it.days_on_list}</b> 天
+                </span>
+              </div>
+            </div>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+function CrawlLog({ overview }: { overview: Overview }) {
+  const byDate = new Map<string, { ok: number; bad: number }>();
+  for (const r of overview.run_summary) {
+    const e = byDate.get(r.date) ?? { ok: 0, bad: 0 };
+    if (r.status === "ok") e.ok += r.n;
+    else e.bad += r.n;
+    byDate.set(r.date, e);
+  }
+  // Latest attempt per list for the newest date, failures first.
+  const latest = overview.run_summary[0]?.date;
+  const seen = new Set<string>();
+  const failed = overview.runs.filter((r) => {
+    if (r.date !== latest || seen.has(r.list_name)) return false;
+    seen.add(r.list_name);
+    return r.status !== "ok";
+  });
+  return (
+    <section className="panel">
+      <h2>采集记录</h2>
+      <div className="crawlsum">
+        {[...byDate].map(([date, e]) => (
+          <div key={date} className="crawlday">
+            <b>{md(date)}</b>
+            <span className="ok">✓ {e.ok} 成功</span>
+            {e.bad > 0 && <span className="error-ink">✕ {e.bad} 未抓全</span>}
+          </div>
         ))}
       </div>
+      {failed.length > 0 && (
+        <details className="crawlfail">
+          <summary>
+            {md(latest)} 未抓全的 {failed.length} 个榜单
+          </summary>
+          <ul>
+            {failed.map((r) => (
+              <li key={r.list_name}>
+                {r.list_name} <span className="muted sm">（有效条目 {r.item_count}，{fmtTime(r.created_at)}）</span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
     </section>
   );
 }

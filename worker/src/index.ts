@@ -3,6 +3,7 @@ import { requireAccess, requireRunner } from "./auth";
 import { buildContext, chapterPath, claim, complete, enqueue, fail, newId, now, progress, saveChapterText } from "./jobs";
 import { ingestRanking } from "./research";
 import type { AppEnv, Env, JobKind } from "./types";
+import { baseModel, costUsd, priceFor } from "./pricing";
 
 const app = new Hono<AppEnv>().basePath("/api");
 
@@ -416,28 +417,71 @@ app.post("/jobs/:id/retry", async (c) => {
 // ---------------------------------------------------------------- stats & research
 
 app.get("/stats/usage", async (c) => {
-  const since = now() - 7 * 24 * 3600 * 1000;
+  const days = Math.min(Math.max(Number(c.req.query("days")) || 7, 1), 365);
+  const since = now() - days * 24 * 3600 * 1000;
+  // Group by Beijing day as well, so each day is priced at the rate in effect then.
   const { results } = await c.env.DB.prepare(
-    `SELECT model, task, COUNT(*) AS calls, SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out,
-            AVG(latency_ms) AS avg_latency_ms
-     FROM llm_call_log WHERE created_at >= ? GROUP BY model, task ORDER BY calls DESC`,
+    `SELECT model, task, date((created_at / 1000) + 8 * 3600, 'unixepoch') AS day,
+            COUNT(*) AS calls, SUM(COALESCE(tokens_in, 0)) AS tokens_in,
+            SUM(COALESCE(tokens_out, 0) + COALESCE(thinking_tokens, 0)) AS tokens_out,
+            SUM(COALESCE(latency_ms, 0)) AS latency_ms
+     FROM llm_call_log WHERE created_at >= ? GROUP BY model, task, day`,
   )
     .bind(since)
-    .all();
-  return c.json(results);
+    .all<{ model: string; task: string; day: string; calls: number; tokens_in: number; tokens_out: number; latency_ms: number }>();
+
+  const today = new Date(now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  const rows = new Map<string, any>();
+  for (const r of results) {
+    const key = `${r.model}\u0000${r.task}`;
+    const price = priceFor(r.model, r.day);
+    const row =
+      rows.get(key) ??
+      rows
+        .set(key, { model: r.model, task: r.task, calls: 0, tokens_in: 0, tokens_out: 0, latency_ms: 0, cost_usd: 0, priced: true })
+        .get(key);
+    row.calls += r.calls;
+    row.tokens_in += r.tokens_in;
+    row.tokens_out += r.tokens_out;
+    row.latency_ms += r.latency_ms;
+    if (price) row.cost_usd += costUsd(price, r.tokens_in, r.tokens_out);
+    else row.priced = false;
+  }
+  const out = [...rows.values()]
+    .map(({ latency_ms, ...r }) => {
+      const p = priceFor(r.model, today);
+      return { ...r, avg_latency_ms: r.calls ? latency_ms / r.calls : 0, price_in: p?.in ?? null, price_out: p?.out ?? null };
+    })
+    .sort((a, b) => b.cost_usd - a.cost_usd || b.calls - a.calls);
+  return c.json({
+    days,
+    rows: out,
+    total_usd: out.reduce((s, r) => s + r.cost_usd, 0),
+    unpriced: [...new Set(out.filter((r) => !r.priced).map((r) => baseModel(r.model)))],
+  });
 });
 
 app.get("/research/overview", async (c) => {
   const db = c.env.DB;
-  const [runs, lists, books] = await Promise.all([
-    db.prepare("SELECT * FROM crawl_run ORDER BY created_at DESC LIMIT 30").all(),
+  const [runs, summary, lists, books] = await Promise.all([
+    db.prepare("SELECT * FROM crawl_run ORDER BY created_at DESC LIMIT 100").all(),
+    // One row per ranking date and outcome; a list crawled twice counts by its latest attempt.
+    db.prepare(
+      `SELECT date, status, COUNT(*) AS n FROM (
+         SELECT platform, list_name, date, status,
+                ROW_NUMBER() OVER (PARTITION BY platform, list_name, date ORDER BY created_at DESC) AS k
+         FROM crawl_run WHERE created_at >= ?)
+       WHERE k = 1 GROUP BY date, status ORDER BY date DESC`,
+    )
+      .bind(now() - 14 * 24 * 3600 * 1000)
+      .all(),
     db.prepare(
       `SELECT platform, list_name, MAX(date) AS latest, COUNT(DISTINCT date) AS days
        FROM rank_snapshot GROUP BY platform, list_name ORDER BY platform, list_name`,
     ).all(),
     db.prepare("SELECT COUNT(*) AS n FROM ext_book").first<number>("n"),
   ]);
-  return c.json({ runs: runs.results, lists: lists.results, ext_books: books });
+  return c.json({ runs: runs.results, run_summary: summary.results, lists: lists.results, ext_books: books });
 });
 
 app.get("/research/ranks", async (c) => {
@@ -448,6 +492,9 @@ app.get("/research/ranks", async (c) => {
     (await c.env.DB.prepare("SELECT MAX(date) AS d FROM rank_snapshot WHERE platform = ? AND list_name = ?").bind(platform, list).first<string>("d"));
   const { results } = await c.env.DB.prepare(
     `SELECT r.rank, e.id, e.title, e.author, e.category, e.intro, e.url, m.word_count, m.readers, m.status,
+            (SELECT p.rank FROM rank_snapshot p WHERE p.platform = r.platform AND p.list_name = r.list_name AND p.ext_book_id = e.id
+               AND p.date = (SELECT MAX(date) FROM rank_snapshot WHERE platform = r.platform AND list_name = r.list_name AND date < r.date)) AS prev_rank,
+            (SELECT MAX(date) FROM rank_snapshot WHERE platform = r.platform AND list_name = r.list_name AND date < r.date) AS prev_date,
             (SELECT MIN(r2.rank) FROM rank_snapshot r2 WHERE r2.ext_book_id = e.id AND r2.platform = r.platform AND r2.list_name = r.list_name) AS best_rank,
             (SELECT COUNT(DISTINCT r3.date) FROM rank_snapshot r3 WHERE r3.ext_book_id = e.id AND r3.platform = r.platform AND r3.list_name = r.list_name) AS days_on_list
      FROM rank_snapshot r JOIN ext_book e ON e.id = r.ext_book_id
@@ -459,21 +506,39 @@ app.get("/research/ranks", async (c) => {
   return c.json({ date, items: results });
 });
 
-// Category heat on the latest snapshot vs 7 days earlier, weighted by rank.
-app.get("/research/categories", async (c) => {
+// Readers per category within one group of lists (e.g. "女频阅读榜"), latest
+// date vs the date before it. Each category list holds the same number of
+// books, so summed readers of its top books is a fair comparison.
+app.get("/research/groups", async (c) => {
   const platform = c.req.query("platform") ?? "";
-  const { results } = await c.env.DB.prepare(
-    `WITH d AS (SELECT MAX(date) AS latest FROM rank_snapshot WHERE platform = ?),
-     heat AS (
-       SELECT e.category, r.date, SUM(1.0 / (1 + r.rank * 0.1)) AS h
-       FROM rank_snapshot r JOIN ext_book e ON e.id = r.ext_book_id, d
-       WHERE r.platform = ? AND e.category IS NOT NULL AND r.date >= date(d.latest, '-30 day')
-       GROUP BY e.category, r.date)
-     SELECT category, date, h FROM heat ORDER BY date`,
+  const group = c.req.query("group") ?? "";
+  const prefix = `${group}·`;
+  const { results: dates } = await c.env.DB.prepare(
+    "SELECT DISTINCT date FROM rank_snapshot WHERE platform = ? AND substr(list_name, 1, ?) = ? ORDER BY date DESC LIMIT 2",
   )
-    .bind(platform, platform)
-    .all();
-  return c.json(results);
+    .bind(platform, prefix.length, prefix)
+    .all<{ date: string }>();
+  const [latest, prev] = [dates[0]?.date ?? "", dates[1]?.date ?? ""];
+  const { results } = await c.env.DB.prepare(
+    `SELECT r.list_name, r.date, COUNT(*) AS books, SUM(COALESCE(m.readers, 0)) AS readers
+     FROM rank_snapshot r LEFT JOIN ext_book_metric m ON m.ext_book_id = r.ext_book_id AND m.date = r.date
+     WHERE r.platform = ? AND substr(r.list_name, 1, ?) = ? AND r.date IN (?, ?)
+     GROUP BY r.list_name, r.date`,
+  )
+    .bind(platform, prefix.length, prefix, latest, prev)
+    .all<{ list_name: string; date: string; books: number; readers: number }>();
+  const rows = new Map<string, { list_name: string; category: string; books: number; readers: number | null; prev_readers: number | null }>();
+  for (const r of results) {
+    const row = rows.get(r.list_name) ?? { list_name: r.list_name, category: r.list_name.slice(prefix.length), books: 0, readers: null, prev_readers: null };
+    if (r.date === latest) Object.assign(row, { books: r.books, readers: r.readers });
+    else row.prev_readers = r.readers;
+    rows.set(r.list_name, row);
+  }
+  return c.json({
+    date: latest || null,
+    prev_date: prev || null,
+    rows: [...rows.values()].filter((r) => r.readers != null).sort((a, b) => (b.readers ?? 0) - (a.readers ?? 0)),
+  });
 });
 
 // ---------------------------------------------------------------- runner
