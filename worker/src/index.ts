@@ -3,7 +3,6 @@ import { requireAccess, requireRunner } from "./auth";
 import { buildContext, chapterPath, claim, complete, enqueue, fail, newId, now, progress, saveChapterText } from "./jobs";
 import { ingestRanking } from "./research";
 import type { AppEnv, Env, JobKind } from "./types";
-import { baseModel, costUsd, priceFor } from "./pricing";
 
 const app = new Hono<AppEnv>().basePath("/api");
 
@@ -419,45 +418,25 @@ app.post("/jobs/:id/retry", async (c) => {
 app.get("/stats/usage", async (c) => {
   const days = Math.min(Math.max(Number(c.req.query("days")) || 7, 1), 365);
   const since = now() - days * 24 * 3600 * 1000;
-  // Group by Beijing day as well, so each day is priced at the rate in effect then.
+  // cost_usd is computed by the runner per call from LiteLLM's price list (the
+  // source ccusage uses). The price columns show the most recent rate seen.
   const { results } = await c.env.DB.prepare(
-    `SELECT model, task, date((created_at / 1000) + 8 * 3600, 'unixepoch') AS day,
-            COUNT(*) AS calls, SUM(COALESCE(tokens_in, 0)) AS tokens_in,
+    `SELECT model, task, COUNT(*) AS calls, SUM(tokens_in) AS tokens_in,
             SUM(COALESCE(tokens_out, 0) + COALESCE(thinking_tokens, 0)) AS tokens_out,
-            SUM(COALESCE(latency_ms, 0)) AS latency_ms
-     FROM llm_call_log WHERE created_at >= ? GROUP BY model, task, day`,
+            AVG(latency_ms) AS avg_latency_ms,
+            SUM(cost_usd) AS cost_usd, COUNT(cost_usd) = COUNT(*) AS priced,
+            (SELECT l2.price_in FROM llm_call_log l2 WHERE l2.model = l.model AND l2.price_in IS NOT NULL ORDER BY l2.created_at DESC LIMIT 1) AS price_in,
+            (SELECT l2.price_out FROM llm_call_log l2 WHERE l2.model = l.model AND l2.price_out IS NOT NULL ORDER BY l2.created_at DESC LIMIT 1) AS price_out
+     FROM llm_call_log l WHERE created_at >= ? GROUP BY model, task ORDER BY cost_usd DESC, calls DESC`,
   )
     .bind(since)
-    .all<{ model: string; task: string; day: string; calls: number; tokens_in: number; tokens_out: number; latency_ms: number }>();
-
-  const today = new Date(now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
-  const rows = new Map<string, any>();
-  for (const r of results) {
-    const key = `${r.model}\u0000${r.task}`;
-    const price = priceFor(r.model, r.day);
-    const row =
-      rows.get(key) ??
-      rows
-        .set(key, { model: r.model, task: r.task, calls: 0, tokens_in: 0, tokens_out: 0, latency_ms: 0, cost_usd: 0, priced: true })
-        .get(key);
-    row.calls += r.calls;
-    row.tokens_in += r.tokens_in;
-    row.tokens_out += r.tokens_out;
-    row.latency_ms += r.latency_ms;
-    if (price) row.cost_usd += costUsd(price, r.tokens_in, r.tokens_out);
-    else row.priced = false;
-  }
-  const out = [...rows.values()]
-    .map(({ latency_ms, ...r }) => {
-      const p = priceFor(r.model, today);
-      return { ...r, avg_latency_ms: r.calls ? latency_ms / r.calls : 0, price_in: p?.in ?? null, price_out: p?.out ?? null };
-    })
-    .sort((a, b) => b.cost_usd - a.cost_usd || b.calls - a.calls);
+    .all<{ model: string; cost_usd: number | null; priced: number }>();
+  const rows = results.map((r) => ({ ...r, cost_usd: r.cost_usd ?? 0, priced: !!r.priced }));
   return c.json({
     days,
-    rows: out,
-    total_usd: out.reduce((s, r) => s + r.cost_usd, 0),
-    unpriced: [...new Set(out.filter((r) => !r.priced).map((r) => baseModel(r.model)))],
+    rows,
+    total_usd: rows.reduce((s, r) => s + r.cost_usd, 0),
+    unpriced: [...new Set(rows.filter((r) => !r.priced).map((r) => r.model))],
   });
 });
 

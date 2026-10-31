@@ -87,6 +87,10 @@ export interface Usage {
   output_tokens?: number;
   thinking_tokens?: number;
   duration_seconds?: number;
+  // Filled by the runner from LiteLLM's price list (USD, per million tokens).
+  price_in?: number;
+  price_out?: number;
+  cost_usd?: number;
 }
 
 export async function complete(
@@ -115,8 +119,9 @@ export async function complete(
     ).bind(JSON.stringify(result), usage[0]?.model ?? null, t, jobId),
     ...usage.map((u) =>
       env.DB.prepare(
-        `INSERT INTO llm_call_log (job_id, task, provider, model, tokens_in, tokens_out, thinking_tokens, latency_ms, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO llm_call_log (job_id, task, provider, model, tokens_in, tokens_out, thinking_tokens, latency_ms,
+                                   price_in, price_out, cost_usd, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         jobId,
         job.kind,
@@ -126,6 +131,9 @@ export async function complete(
         u.output_tokens ?? null,
         u.thinking_tokens ?? null,
         u.duration_seconds != null ? Math.round(u.duration_seconds * 1000) : null,
+        u.price_in ?? null,
+        u.price_out ?? null,
+        u.cost_usd ?? null,
         t,
       ),
     ),

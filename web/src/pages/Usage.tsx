@@ -12,7 +12,7 @@ interface UsageRow {
   avg_latency_ms: number;
   cost_usd: number;
   priced: boolean;
-  price_in: number | null; // USD per million tokens, today's rate
+  price_in: number | null; // USD per million tokens, latest rate seen
   price_out: number | null;
 }
 
@@ -87,7 +87,7 @@ export default function UsagePage() {
           </div>
         )}
         <p className="muted sm">
-          费用按调用当天的官方 API 单价折算，单价列显示的是今天的价格。通过 agy 订阅额度调用时不会按 token 计费，这里只用来对比模型和任务的花费。
+          单价来自 LiteLLM 价格表（和 ccusage 同一个来源），每次调用时由 Runner 按当天价格算好费用；单价列是最近一次调用时的价格。通过 agy 订阅额度调用时不会按 token 计费，这里只用来对比模型和任务的花费。
           {!!usage.data?.unpriced.length && ` 未定价模型：${usage.data.unpriced.join("、")}（不计入合计）。`}
         </p>
       </section>

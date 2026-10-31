@@ -14,11 +14,13 @@ import sys
 import threading
 import time
 
-from . import crawl_fanqie, prompts
+from . import crawl_fanqie, pricing, prompts
 from .agy import AgyError, parse_json, run_once
 from .api import Api, ApiError
 
 log = logging.getLogger("inkforge.runner")
+
+PRICES: pricing.Prices | None = None  # set in main()
 
 # Initial routing from the 2026-10-29 pilot (docs/benchmarks). Each task lists
 # models in fallback order; creative tasks never fall back to a free API tier.
@@ -94,7 +96,7 @@ def run_job(api: Api, job: dict, ctx: dict, routes: dict, workdir: str, timeout:
                 last_err = e
                 log.warning("%s on %s failed: %s", kind, model, e)
                 break  # next model
-            usage.append(res.usage)
+            usage.append(PRICES.annotate(res.usage) if PRICES else res.usage)
             stream.flush()
             if kind in JSON_TASKS:
                 try:
@@ -210,6 +212,8 @@ def main():
         runner_id=env.get("RUNNER_ID") or f"{socket.gethostname()}-{os.getpid()}",
     )
     state_dir = os.path.expanduser(env.get("INKFORGE_STATE", "~/.inkforge"))
+    global PRICES
+    PRICES = pricing.Prices(state_dir)
     if env.get("CRAWL_ENABLED", "1") != "0":
         CrawlScheduler(api, state_dir, at=env.get("CRAWL_AT", "15:30")).start()
     serve(
