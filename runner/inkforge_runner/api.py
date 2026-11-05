@@ -57,5 +57,8 @@ class Api:
     def fail(self, job_id: str, error: str, retry: bool):
         return self._post(f"/jobs/{job_id}/fail", {"runner_id": self.runner_id, "error": error, "retry": retry})
 
+    def defer(self, job_id: str, error: str, wait_seconds: float):
+        return self._post(f"/jobs/{job_id}/defer", {"runner_id": self.runner_id, "error": error, "wait_seconds": wait_seconds})
+
     def ingest(self, batch: dict):
         return self._post("/research/ingest", batch, timeout=120)[1]

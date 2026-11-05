@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { api, ApiError, SEGMENT_LABEL, STATUS_LABEL, type Beat, type BookDetail, type Character, type Job, type Segment } from "../api";
-import { cancelJob, Empty, ErrorLine, JobPanel, retryJob, TagPicker, Tags } from "../components";
+import { api, ApiError, JOB_LABEL, SEGMENT_LABEL, STATUS_LABEL, type Beat, type BookDetail, type Character, type Job, type LogicReport, type Review, type Segment } from "../api";
+import { cancelJob, Empty, ErrorLine, fmtTime, JobPanel, retryJob, ScoreBadge, TagPicker, Tags } from "../components";
 import { isActive, useAsync, useJob } from "../hooks";
 import { Progress } from "./Books";
 import RelationGraph from "./RelationGraph";
@@ -19,18 +19,45 @@ export default function BookPage() {
   const [params, setParams] = useSearchParams();
   const tab = (params.get("tab") as Tab) || "overview";
   const detail = useAsync(() => api.get<BookDetail>(`/books/${id}`), [id]);
-  // Job ids keyed by "kind" or "kind:chapterId", restored from the server on load.
+  // Job ids keyed by "kind" or "kind:chapterId". Polled, because the auto-write
+  // queues each next job on the server.
   const [jobs, setJobs] = useState<Record<string, string>>({});
+  const [latest, setLatest] = useState<Job | null>(null);
+  const activeIds = useRef("");
+  const reloadDetail = detail.reload;
   useEffect(() => {
-    api.get<Job[]>(`/jobs?book_id=${id}&active=1`).then((list) => {
-      const m: Record<string, string> = {};
-      for (const j of list.reverse()) {
-        const p = JSON.parse(j.payload || "{}");
-        m[p.chapter_id ? `${j.kind}:${p.chapter_id}` : j.kind] = j.id;
+    let stop = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = async () => {
+      try {
+        const list = await api.get<Job[]>(`/jobs?book_id=${id}`);
+        if (stop) return;
+        const active = list.filter((j) => isActive(j));
+        setJobs((m) => {
+          const next = { ...m };
+          for (const j of active) {
+            const p = JSON.parse(j.payload || "{}");
+            next[p.chapter_id ? `${j.kind}:${p.chapter_id}` : j.kind] = j.id;
+          }
+          return Object.keys(next).every((k) => next[k] === m[k]) ? m : next;
+        });
+        setLatest(list[0] ?? null);
+        const ids = active.map((j) => j.id).join();
+        if (ids !== activeIds.current) {
+          activeIds.current = ids;
+          reloadDetail();
+        }
+      } catch {
+        /* transient; keep polling */
       }
-      setJobs(m);
-    });
-  }, [id]);
+      timer = setTimeout(tick, 5000);
+    };
+    tick();
+    return () => {
+      stop = true;
+      clearTimeout(timer);
+    };
+  }, [id, reloadDetail]);
 
   const startJob = async (kind: string, extra: Record<string, unknown> = {}) => {
     const r = await api.post<{ job_id: string }>(`/books/${id}/jobs`, { kind, ...extra });
@@ -54,6 +81,11 @@ export default function BookPage() {
           <span className="badge">{STATUS_LABEL[d.book.status]}</span>
           <Tags tags={d.tags.map((t) => t.name)} />
           <span className="spacer" />
+          {d.book.word_count > 0 && (
+            <Link className="btn ghost sm" to={`/read/${id}`}>
+              阅读
+            </Link>
+          )}
           <a className="btn ghost sm" href={`/api/books/${id}/export`}>
             导出 Markdown
           </a>
@@ -74,7 +106,7 @@ export default function BookPage() {
       {tab === "overview" && <Overview d={d} reload={detail.reload} />}
       {tab === "characters" && <Characters d={d} reload={detail.reload} jobId={jobs.characters} startJob={startJob} next={() => setParams({ tab: "beats" })} />}
       {tab === "beats" && <Beats d={d} reload={detail.reload} jobId={jobs.beats} startJob={startJob} next={() => setParams({ tab: "write" })} />}
-      {tab === "write" && <Write d={d} reload={detail.reload} jobs={jobs} startJob={startJob} />}
+      {tab === "write" && <Write d={d} reload={detail.reload} jobs={jobs} latest={latest} startJob={startJob} />}
     </div>
   );
 }
@@ -500,34 +532,220 @@ function SegmentBeats({ s, d, reload }: { s: Segment; d: BookDetail; reload: () 
 
 // ---------------------------------------------------------------- write
 
+const CHAPTER_KINDS = ["draft", "polish", "review", "rewrite"];
+
+// One button to write the rest of the book, and where that run is now.
+function AutoBar({ d, latest, onJump, reload }: { d: BookDetail; latest: Job | null; onJump: (id: string) => void; reload: () => void }) {
+  const [err, setErr] = useState<string | null>(null);
+  const payload = latest ? JSON.parse(latest.payload || "{}") : {};
+  const auto = latest && payload.auto ? latest : null;
+  const seg = auto ? d.segments.find((s) => s.id === payload.chapter_id) : null;
+  const left = d.segments.filter((s) => s.status !== "final" && s.status !== "flagged").length;
+  const logicLeft = d.segments.filter((s) => s.logic_version !== s.version).length;
+  const passed = d.segments.filter((s) => s.status === "final").length;
+  const flagged = d.segments.filter((s) => s.status === "flagged").length;
+  const start = () => {
+    setErr(null);
+    api.post(`/books/${d.book.id}/write`).then(reload).catch((e) => setErr(e.message));
+  };
+  const running = isActive(latest);
+  return (
+    <section className="panel autobar">
+      <div className="row wrap">
+        {running && auto ? (
+          <>
+            <span className="spinner" />
+            <span>
+              自动写作中 · {seg ? <button className="link" onClick={() => onJump(seg.id)}>第 {seg.ord} 段</button> : null} · {JOB_LABEL[auto.kind] ?? auto.kind}
+              {auto.kind === "rewrite" && seg ? `（第 ${seg.rewrites + 1}/${d.max_rewrites} 轮）` : ""}
+              {auto.not_before != null && auto.not_before > Date.now() ? ` · 模型额度用完，${fmtTime(auto.not_before)} 后自动继续` : ""}
+            </span>
+          </>
+        ) : left > 0 ? (
+          <button className="btn primary" onClick={start} disabled={running}>
+            {passed + flagged > 0 || auto ? "继续写完全书" : "一键写完全书"}
+          </button>
+        ) : logicLeft > 0 ? (
+          <button className="btn primary" onClick={start} disabled={running}>
+            复核全书逻辑
+          </button>
+        ) : (
+          <b>全书写完了</b>
+        )}
+        <span className="muted sm">
+          已过审 {passed}/{d.segments.length} 段{flagged > 0 ? `，${flagged} 段重写 ${d.max_rewrites} 轮仍偏高` : ""}
+        </span>
+        <span className="spacer" />
+        {running && auto && (
+          <button className="btn ghost sm" onClick={() => cancelJob(auto.id).then(reload)}>
+            停下
+          </button>
+        )}
+      </div>
+      {auto?.status === "failed" && <div className="joberr">上一步失败了，可以点“继续写完全书”重试：{auto.error}</div>}
+      <ErrorLine error={err} />
+      <p className="muted sm autohelp">
+        流程：Argon 4 写初稿 → Argon 4 审稿打 AI 味分 → 超过 {d.ai_score_max} 分由 Opus 按意见重写再审，最多 {d.max_rewrites} 轮，还没过就留下分数最低的版本并标出来。旧版本都保留。
+      </p>
+    </section>
+  );
+}
+
 function Write({
   d,
   reload,
   jobs,
+  latest,
   startJob,
 }: {
   d: BookDetail;
   reload: () => void;
   jobs: Record<string, string>;
+  latest: Job | null;
   startJob: (k: string, e?: any) => Promise<string>;
 }) {
   const [sel, setSel] = useState<string | null>(d.segments.find((s) => s.status === "todo")?.id ?? d.segments[0]?.id ?? null);
   if (!d.segments.length) return <Empty>先生成节拍表，再逐段写正文。</Empty>;
   const seg = d.segments.find((s) => s.id === sel) ?? d.segments[0];
   return (
+    <div className="writer-wrap">
+    <AutoBar d={d} latest={latest} onJump={setSel} reload={reload} />
     <div className="writer">
       <aside className="seglist">
         {d.segments.map((s) => (
           <button key={s.id} className={`segitem ${s.id === seg.id ? "on" : ""}`} onClick={() => setSel(s.id)}>
             <span className="segno">{s.ord}</span>
             <span className="grow">{s.title}</span>
+            {s.ai_score != null && <span className={`segscore ${s.ai_score <= d.ai_score_max ? "pass" : "over"}`}>{s.ai_score}</span>}
             <span className={`dot ${s.status}`} title={SEGMENT_LABEL[s.status]} />
-            {(jobs[`draft:${s.id}`] || jobs[`polish:${s.id}`]) && <span className="spinner sm" />}
+            {latest && isActive(latest) && JSON.parse(latest.payload || "{}").chapter_id === s.id && <span className="spinner sm" />}
           </button>
         ))}
       </aside>
-      <SegmentWriter key={seg.id} seg={seg} d={d} reload={reload} jobs={jobs} startJob={startJob} />
+      <SegmentWriter key={seg.id} seg={seg} d={d} reload={reload} jobs={jobs} autoRunning={isActive(latest)} startJob={startJob} />
     </div>
+    </div>
+  );
+}
+
+function ReviewPanel({ seg, max }: { seg: Segment; max: number }) {
+  const data = useAsync(() => api.get<Review[]>(`/chapters/${seg.id}/reviews`), [seg.id, seg.version, seg.ai_score]);
+  const reviews = data.data ?? [];
+  const r = reviews[0];
+  if (!r) return null;
+  const history = reviews.slice().reverse();
+  return (
+    <section className="panel review">
+      <div className="panelhead">
+        <h2>Argon 4 审稿</h2>
+        <span className="muted sm">
+          v{r.version} · {r.model} · {fmtTime(r.created_at)}
+          {r.version !== seg.version && ` · 当前已是 v${seg.version}，${seg.logic_version === seg.version ? "只修了逻辑，分数沿用" : "还没评"}`}
+        </span>
+      </div>
+      <div className="reviewtop">
+        <ScoreBadge score={r.ai_score} max={max} />
+        {r.quality != null && (
+          <span>
+            故事质量 <b>{r.quality}</b>
+          </span>
+        )}
+        {history.length > 1 && <span className="muted sm">历次：{history.map((h) => `v${h.version} ${h.ai_score}`).join(" → ")}</span>}
+      </div>
+      {r.verdict && <p>{r.verdict}</p>}
+      <ol className="bars dims">
+        {Object.entries(r.dimensions ?? {}).map(([k, v]) => (
+          <li key={k}>
+            <div className="dimrow">
+              <span className="bar-label">{k}</span>
+              <span className="bar-track">
+                <span className="bar-fill" style={{ width: `${v}%` }} />
+              </span>
+              <span className="bar-value">{v}</span>
+            </div>
+          </li>
+        ))}
+      </ol>
+      {!!r.issues?.length && (
+        <details open={seg.status !== "final"}>
+          <summary>要改的问题（{r.issues.length}）</summary>
+          <ul className="issues">
+            {r.issues.map((i, n) => (
+              <li key={n}>
+                <span className="badge">{i.type}</span> <q>{i.quote}</q>
+                <div className="muted sm">{i.problem}</div>
+                {i.fix && <div className="sm">建议：{i.fix}</div>}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {!!r.strengths?.length && (
+        <details>
+          <summary>写得好的地方</summary>
+          <ul>{r.strengths.map((s, n) => <li key={n}>{s}</li>)}</ul>
+        </details>
+      )}
+    </section>
+  );
+}
+
+function LogicPanel({ seg }: { seg: Segment }) {
+  const data = useAsync(() => api.get<LogicReport[]>(`/chapters/${seg.id}/logic`), [seg.id, seg.version, seg.logic_version]);
+  const r = data.data?.[0];
+  if (!r) return null;
+  const edits = r.fix?.edits ?? [];
+  const skipped = r.fix?.skipped ?? [];
+  return (
+    <section className="panel review">
+      <div className="panelhead">
+        <h2>逻辑复核</h2>
+        <span className="muted sm">
+          v{r.version} · {r.model} · {fmtTime(r.created_at)}
+        </span>
+      </div>
+      {r.issues.length === 0 ? (
+        <p>没有查出时间、事实上的矛盾。</p>
+      ) : (
+        <p>
+          查出 {r.issues.length} 处，{r.fix ? `改了 ${edits.length} 处，没改 ${skipped.length} 处` : "等待修改"}。
+        </p>
+      )}
+      {edits.length > 0 && (
+        <ul className="issues">
+          {edits.map((e, n) => (
+            <li key={n}>
+              <del>{e.old}</del>
+              <div>{e.new}</div>
+              {e.why && <div className="muted sm">{e.why}</div>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {skipped.length > 0 && (
+        <details>
+          <summary>没改的（{skipped.length}）</summary>
+          <ul className="issues">
+            {skipped.map((s, n) => (
+              <li key={n}>
+                <q>{s.quote}</q>
+                <div className="muted sm">{s.why}</div>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {!r.fix && r.issues.length > 0 && (
+        <ul className="issues">
+          {r.issues.map((i, n) => (
+            <li key={n}>
+              <span className="badge">{i.type}</span> <q>{i.quote}</q>
+              <div className="muted sm">{i.problem}</div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }
 
@@ -536,12 +754,14 @@ function SegmentWriter({
   d,
   reload,
   jobs,
+  autoRunning,
   startJob,
 }: {
   seg: Segment;
   d: BookDetail;
   reload: () => void;
   jobs: Record<string, string>;
+  autoRunning: boolean;
   startJob: (k: string, e?: any) => Promise<string>;
 }) {
   const chapter = useAsync(() => api.get<{ text: string; version: number; summary: string }>(`/chapters/${seg.id}`), [seg.id]);
@@ -561,11 +781,15 @@ function SegmentWriter({
   };
   const draftJob = useJob(jobs[`draft:${seg.id}`] ?? null, after);
   const polishJob = useJob(jobs[`polish:${seg.id}`] ?? null, after);
-  const running = isActive(draftJob) ? draftJob : isActive(polishJob) ? polishJob : null;
-  const lastJob = running ?? (draftJob && polishJob ? (draftJob.updated_at > polishJob.updated_at ? draftJob : polishJob) : draftJob ?? polishJob);
+  const reviewJob = useJob(jobs[`review:${seg.id}`] ?? null, after);
+  const rewriteJob = useJob(jobs[`rewrite:${seg.id}`] ?? null, after);
+  const tracked = [draftJob, polishJob, reviewJob, rewriteJob].filter((j): j is Job => !!j);
+  const running = tracked.find((j) => isActive(j)) ?? null;
+  const lastJob = running ?? tracked.reduce<Job | null>((a, j) => (!a || j.updated_at > a.updated_at ? j : a), null);
+  const busy = !!running || autoRunning;
 
-  const run = async (kind: "draft" | "polish") => {
-    if (dirty && !confirm("有未保存的修改，生成会覆盖当前正文（旧版本会保留）。继续？")) return;
+  const run = async (kind: (typeof CHAPTER_KINDS)[number]) => {
+    if (kind !== "review" && dirty && !confirm("有未保存的修改，生成会覆盖当前正文（旧版本会保留）。继续？")) return;
     setErr(null);
     await startJob(kind, { chapter_id: seg.id, instruction: instruction || undefined }).catch((e) => setErr(e.message));
   };
@@ -585,6 +809,7 @@ function SegmentWriter({
           <h3>{seg.title}</h3>
           <span className="badge">{SEGMENT_LABEL[seg.status]}</span>
           {seg.version > 0 && <span className="muted sm">v{seg.version}</span>}
+          {seg.status !== "todo" && <ScoreBadge score={seg.ai_score} max={d.ai_score_max} />}
         </div>
         <ol className="beats compact">
           {(seg.outline.beats ?? []).map((b, i) => (
@@ -596,18 +821,27 @@ function SegmentWriter({
         </ol>
         <div className="row wrap">
           <input className="grow" placeholder="这次的额外要求（可选），例如：多写男主的反应、结尾更虐" value={instruction} onChange={(e) => setInstruction(e.target.value)} />
-          <button className="btn primary" onClick={() => run("draft")} disabled={!!running}>
-            {seg.status === "todo" ? "写这一段" : "重写"}
+          <button className="btn primary" onClick={() => run("draft")} disabled={busy}>
+            {seg.status === "todo" ? "写这一段" : "推翻重写"}
           </button>
-          <button className="btn ghost" onClick={() => run("polish")} disabled={!!running || seg.status === "todo"}>
-            润色 / 去 AI 味
+          <button className="btn ghost" onClick={() => run("polish")} disabled={busy || seg.status === "todo"}>
+            润色
+          </button>
+          <button className="btn ghost" onClick={() => run("review")} disabled={busy || seg.status === "todo"}>
+            让 Argon 4 审稿
+          </button>
+          <button className="btn ghost" onClick={() => run("rewrite")} disabled={busy || seg.ai_score == null}>
+            按审稿意见重写
           </button>
         </div>
         <ErrorLine error={err} />
         <JobPanel job={lastJob} onCancel={() => running && cancelJob(running.id)} onRetry={() => lastJob && retryJob(lastJob.id)} />
       </section>
 
-      {running?.stream_text ? (
+      <ReviewPanel seg={seg} max={d.ai_score_max} />
+      <LogicPanel seg={seg} />
+
+      {running?.stream_text && running.kind !== "review" ? (
         <article className="manuscript live">{running.stream_text}</article>
       ) : (
         <section className="panel editor">

@@ -153,7 +153,7 @@ export function JobPanel({ job, onCancel, onRetry }: { job: Job | null; onCancel
         )}
       </div>
       {job.error && <div className="joberr">{job.error}</div>}
-      {isActive(job) && job.stream_text && <pre ref={boxRef} className="stream">{job.stream_text}</pre>}
+      {isActive(job) && job.stream_text && !["review", "logic_check", "logic_fix"].includes(job.kind) && <pre ref={boxRef} className="stream">{job.stream_text}</pre>}
     </div>
   );
 }
@@ -179,6 +179,17 @@ export async function cancelJob(id: string) {
 
 export async function retryJob(id: string) {
   await api.post(`/jobs/${id}/retry`);
+}
+
+// The AI score with its verdict in words, so it never relies on colour alone.
+export function ScoreBadge({ score, max }: { score: number | null | undefined; max: number }) {
+  if (score == null) return <span className="score muted">AI 味未评</span>;
+  const pass = score <= max;
+  return (
+    <span className={`score ${pass ? "pass" : "over"}`} title={`Argon 4 的编辑判断，0-100，越高越像 AI；${max} 分以内算过`}>
+      AI 味 {Math.round(score)} · {pass ? "过" : "偏高"}
+    </span>
+  );
 }
 
 export function Empty({ children }: { children: ReactNode }) {

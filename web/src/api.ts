@@ -101,10 +101,13 @@ export interface Segment {
   id: string;
   ord: number;
   title: string;
-  status: "todo" | "draft" | "polished" | "final";
+  status: "todo" | "draft" | "polished" | "final" | "flagged";
   word_count: number;
   version: number;
   summary: string;
+  ai_score: number | null;
+  rewrites: number;
+  logic_version: number | null;
   outline_node_id: string;
   outline: { beats?: Beat[]; purpose?: string; target_words?: number };
 }
@@ -117,6 +120,42 @@ export interface BookDetail {
   characters: Character[];
   relations: Relation[];
   segments: Segment[];
+  ai_score_max: number;
+  max_rewrites: number;
+}
+
+export interface Review {
+  id: number;
+  version: number;
+  ai_score: number;
+  quality: number | null;
+  model: string;
+  created_at: number;
+  dimensions: Record<string, number>;
+  verdict?: string;
+  strengths?: string[];
+  issues?: { type: string; quote: string; problem: string; fix?: string }[];
+  rewrite_brief?: string[];
+}
+
+export interface ShelfBook {
+  id: string;
+  title: string;
+  channel: string;
+  premise: string;
+  word_count: number;
+  tags: string[];
+  chapters: number;
+  written: number;
+  flagged: number;
+  ai_score: number | null;
+  finished: boolean;
+}
+
+export interface ReadData {
+  book: { id: string; title: string; channel: string; premise: string; word_count: number };
+  chapters: { id: string; ord: number; title: string; status: string; word_count: number; ai_score: number | null; text: string }[];
+  ai_score_max: number;
 }
 
 export interface Job {
@@ -130,8 +169,26 @@ export interface Job {
   error: string | null;
   model: string | null;
   attempts: number;
+  not_before: number | null;
   created_at: number;
   updated_at: number;
+}
+
+export interface LogicIssue {
+  type: string;
+  quote: string;
+  evidence?: string;
+  problem: string;
+  fix?: string;
+}
+
+export interface LogicReport {
+  id: number;
+  version: number;
+  model: string | null;
+  created_at: number;
+  issues: LogicIssue[];
+  fix: { edits: { old: string; new: string; why?: string }[]; skipped: { quote: string; why: string }[] } | null;
 }
 
 export const STATUS_LABEL: Record<string, string> = {
@@ -139,6 +196,7 @@ export const STATUS_LABEL: Record<string, string> = {
   outline: "大纲",
   writing: "写作中",
   polishing: "待润色",
+  finished: "已写完",
   published: "已发布",
   dropped: "弃坑",
 };
@@ -148,6 +206,7 @@ export const SEGMENT_LABEL: Record<string, string> = {
   draft: "初稿",
   polished: "已润色",
   final: "定稿",
+  flagged: "没过审",
 };
 
 export const JOB_LABEL: Record<string, string> = {
@@ -158,4 +217,8 @@ export const JOB_LABEL: Record<string, string> = {
   beats: "生成节拍表",
   draft: "写正文",
   polish: "润色",
+  review: "Argon 审稿",
+  rewrite: "按审稿意见重写",
+  logic_check: "逻辑复核",
+  logic_fix: "修逻辑错误",
 };

@@ -20,7 +20,11 @@ export type JobKind =
   | "characters"
   | "beats"
   | "draft"
-  | "polish";
+  | "polish"
+  | "review"
+  | "rewrite"
+  | "logic_check"
+  | "logic_fix";
 
 export interface JobRow {
   id: string;
@@ -36,6 +40,7 @@ export interface JobRow {
   runner_id: string | null;
   attempts: number;
   max_attempts: number;
+  not_before: number | null;
   created_at: number;
   updated_at: number;
 }

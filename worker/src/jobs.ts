@@ -2,6 +2,12 @@ import type { Env, JobKind, JobRow } from "./types";
 
 const LEASE_MS = 5 * 60 * 1000;
 const TAIL_CHARS = 2000;
+// A chapter passes review at or below this AI score. Calibrated on 2026-11-05:
+// an Argon draft and its polish both score about 60 and an Opus rewrite 31-36.
+// Repeat reviews of one text can differ by up to 9 points, so a score near the
+// line can land on either side of it.
+export const AI_SCORE_MAX = 40;
+export const MAX_REWRITES = 3;
 
 export const now = () => Date.now();
 export const newId = () => crypto.randomUUID();
@@ -43,10 +49,11 @@ export async function claim(env: Env, runnerId: string): Promise<JobRow | null> 
        SELECT id FROM job
        WHERE (status = 'queued' OR (status = 'running' AND lease_until < ?))
          AND attempts < max_attempts
+         AND (not_before IS NULL OR not_before <= ?)
        ORDER BY created_at LIMIT 1)
      RETURNING *`,
   )
-    .bind(runnerId, t, t, t + LEASE_MS, t, t)
+    .bind(runnerId, t, t, t + LEASE_MS, t, t, t)
     .first<JobRow>();
 }
 
@@ -77,6 +84,19 @@ export async function fail(env: Env, jobId: string, runnerId: string, error: str
      WHERE id = ? AND runner_id = ? AND status = 'running'`,
   )
     .bind(retry ? 1 : 0, error.slice(0, 2000), t, jobId, runnerId)
+    .run();
+}
+
+// Hold the job until a model quota recovers. This doesn't use up an attempt, and
+// other jobs keep running in the meantime.
+export async function defer(env: Env, jobId: string, runnerId: string, error: string, waitSeconds: number) {
+  const t = now();
+  await env.DB.prepare(
+    `UPDATE job SET status = 'queued', not_before = ?, attempts = attempts - 1, error = ?,
+       runner_id = NULL, lease_until = NULL, updated_at = ?
+     WHERE id = ? AND runner_id = ? AND status = 'running'`,
+  )
+    .bind(t + waitSeconds * 1000, error.slice(0, 2000), t, jobId, runnerId)
     .run();
 }
 
@@ -114,7 +134,7 @@ export async function complete(
   const t = now();
   const stmts = [
     env.DB.prepare(
-      `UPDATE job SET status = 'done', progress = 1, result = ?, model = ?, lease_until = NULL, updated_at = ?
+      `UPDATE job SET status = 'done', progress = 1, result = ?, model = ?, error = NULL, lease_until = NULL, updated_at = ?
        WHERE id = ?`,
     ).bind(JSON.stringify(result), usage[0]?.model ?? null, t, jobId),
     ...usage.map((u) =>
@@ -139,7 +159,87 @@ export async function complete(
     ),
   ];
   await env.DB.batch(stmts);
+  if (payload.auto && job.book_id) await advance(env, job.book_id);
   return { ok: true };
+}
+
+// ---------------------------------------------------------------- auto-write
+
+// Queue the next step for a book: draft -> review -> rewrite until the score
+// passes, then on to the next chapter. Everything it decides comes from the
+// chapters' own state, so it can be restarted at any point. A chapter still over
+// the limit after MAX_REWRITES keeps its best version, is flagged for the author,
+// and the book moves on. Once every chapter is through, each gets one continuity
+// check against the whole book, and one small fix if the check found errors.
+export async function advance(env: Env, bookId: string): Promise<string | null> {
+  const active = await env.DB.prepare("SELECT id FROM job WHERE book_id = ? AND status IN ('queued', 'running') LIMIT 1")
+    .bind(bookId)
+    .first<string>("id");
+  if (active) return active;
+  const { results } = await env.DB.prepare(
+    "SELECT c.id, c.ord, c.status, c.version, c.ai_score, c.rewrites, c.logic_version, b.slug FROM chapter c JOIN book b ON b.id = c.book_id WHERE c.book_id = ? ORDER BY c.ord",
+  )
+    .bind(bookId)
+    .all<AutoChapter>();
+  for (const ch of results) {
+    if (ch.status === "final" || ch.status === "flagged") continue;
+    const auto = { chapter_id: ch.id, auto: true };
+    if (ch.status === "todo") return enqueue(env, "draft", auto, bookId);
+    if (ch.ai_score == null) return enqueue(env, "review", auto, bookId);
+    if (ch.ai_score <= AI_SCORE_MAX) {
+      await env.DB.prepare("UPDATE chapter SET status = 'final', updated_at = ? WHERE id = ?").bind(now(), ch.id).run();
+    } else if (ch.rewrites < MAX_REWRITES) {
+      return enqueue(env, "rewrite", auto, bookId);
+    } else {
+      await flagBestVersion(env, ch);
+    }
+  }
+  for (const ch of results) {
+    if (ch.logic_version === ch.version) continue;
+    // A check that found nothing sets logic_version itself, so a report on this
+    // version means there are errors left to fix.
+    const reported = await env.DB.prepare("SELECT id FROM chapter_logic WHERE chapter_id = ? AND version = ? LIMIT 1")
+      .bind(ch.id, ch.version)
+      .first<number>("id");
+    return enqueue(env, reported ? "logic_fix" : "logic_check", { chapter_id: ch.id, auto: true }, bookId);
+  }
+  if (results.length) {
+    await env.DB.prepare("UPDATE book SET status = 'finished', updated_at = ? WHERE id = ?").bind(now(), bookId).run();
+  }
+  return null;
+}
+
+interface AutoChapter {
+  id: string;
+  ord: number;
+  status: string;
+  version: number;
+  ai_score: number | null;
+  rewrites: number;
+  logic_version: number | null;
+  slug: string;
+}
+
+async function flagBestVersion(env: Env, ch: AutoChapter) {
+  // One review per round of this cycle; older reviews belong to earlier drafts.
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM chapter_review WHERE chapter_id = ? ORDER BY version DESC, id DESC LIMIT ?",
+  )
+    .bind(ch.id, MAX_REWRITES + 1)
+    .all<any>();
+  const best = results.reduce((a, b) => (b.ai_score < a.ai_score ? b : a), results[0]);
+  const older = best && best.version !== ch.version ? await env.LIB.get(chapterPath(ch.slug, ch.ord, best.version)) : null;
+  if (!older) {
+    await env.DB.prepare("UPDATE chapter SET status = 'flagged', updated_at = ? WHERE id = ?").bind(now(), ch.id).run();
+    return;
+  }
+  await saveChapterText(env, ch.id, await older.text(), "flagged");
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT INTO chapter_review (chapter_id, version, ai_score, quality, report_json, model, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).bind(ch.id, ch.version + 1, best.ai_score, best.quality, best.report_json, best.model, now()),
+    env.DB.prepare("UPDATE chapter SET ai_score = ? WHERE id = ?").bind(best.ai_score, ch.id),
+  ]);
 }
 
 // ---------------------------------------------------------------- results
@@ -247,16 +347,66 @@ async function applyResult(env: Env, job: JobRow, payload: any, result: any) {
       await saveChapterText(env, payload.chapter_id, text, job.kind === "draft" ? "draft" : "polished", result.summary);
       return;
     }
+    case "rewrite": {
+      const text = str(result.text);
+      if (!text) throw new Error("empty text");
+      await saveChapterText(env, payload.chapter_id, text, "polished", result.summary, true);
+      return;
+    }
+    case "review": {
+      const score = Number(result.ai_score);
+      if (!Number.isFinite(score)) throw new Error("review has no score");
+      const { model, version, ai_score: _score, quality, ...report } = result;
+      await env.DB.batch([
+        env.DB.prepare(
+          "INSERT INTO chapter_review (chapter_id, version, ai_score, quality, report_json, model, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ).bind(payload.chapter_id, version, score, typeof quality === "number" ? quality : null, JSON.stringify(report), str(model), t),
+        // If the text changed during the review, this score belongs to the old version.
+        env.DB.prepare("UPDATE chapter SET ai_score = ?, updated_at = ? WHERE id = ? AND version = ?").bind(score, t, payload.chapter_id, version),
+      ]);
+      return;
+    }
+    case "logic_check": {
+      const issues = Array.isArray(result.issues) ? result.issues : [];
+      await env.DB.batch([
+        env.DB.prepare("INSERT INTO chapter_logic (chapter_id, version, report_json, model, created_at) VALUES (?, ?, ?, ?, ?)").bind(
+          payload.chapter_id,
+          result.version,
+          JSON.stringify({ timeline: result.timeline ?? [], issues }),
+          str(result.model),
+          t,
+        ),
+        ...(issues.length
+          ? []
+          : [env.DB.prepare("UPDATE chapter SET logic_version = version, updated_at = ? WHERE id = ? AND version = ?").bind(t, payload.chapter_id, result.version)]),
+      ]);
+      return;
+    }
+    case "logic_fix":
+      await saveLogicFix(env, payload.chapter_id, result);
+      return;
   }
 }
 
-export async function saveChapterText(env: Env, chapterId: string, text: string, status: string, summary?: string) {
-  const ch = await env.DB.prepare(
-    "SELECT c.*, b.slug FROM chapter c JOIN book b ON b.id = c.book_id WHERE c.id = ?",
-  )
+interface StoredChapter {
+  id: string;
+  book_id: string;
+  ord: number;
+  version: number;
+  r2_path: string | null;
+  slug: string;
+  summary: string;
+}
+
+async function loadChapter(env: Env, chapterId: string): Promise<StoredChapter> {
+  const ch = await env.DB.prepare("SELECT c.*, b.slug FROM chapter c JOIN book b ON b.id = c.book_id WHERE c.id = ?")
     .bind(chapterId)
-    .first<{ id: string; book_id: string; ord: number; version: number; r2_path: string | null; slug: string; summary: string }>();
+    .first<StoredChapter>();
   if (!ch) throw new Error("chapter not found");
+  return ch;
+}
+
+async function putChapterText(env: Env, ch: StoredChapter, text: string): Promise<string> {
   const path = chapterPath(ch.slug, ch.ord);
   // Keep the previous version next to the current one.
   if (ch.r2_path && ch.version > 0) {
@@ -264,12 +414,48 @@ export async function saveChapterText(env: Env, chapterId: string, text: string,
     if (prev) await env.LIB.put(chapterPath(ch.slug, ch.ord, ch.version), await prev.text());
   }
   await env.LIB.put(path, text, { httpMetadata: { contentType: "text/markdown; charset=utf-8" } });
+  return path;
+}
+
+// The fix only swaps a few sentences, so the chapter keeps its status and AI score.
+// One pass only: logic_version moves on whether or not anything changed.
+async function saveLogicFix(env: Env, chapterId: string, result: any) {
+  const ch = await loadChapter(env, chapterId);
+  const t = now();
+  const fix = env.DB.prepare("UPDATE chapter_logic SET fix_json = ? WHERE chapter_id = ? AND version = ?").bind(
+    JSON.stringify({ edits: result.edits ?? [], skipped: result.skipped ?? [] }),
+    chapterId,
+    ch.version,
+  );
+  const text = str(result.text);
+  if (!result.edits?.length || !text) {
+    await env.DB.batch([fix, env.DB.prepare("UPDATE chapter SET logic_version = version, updated_at = ? WHERE id = ?").bind(t, chapterId)]);
+    return;
+  }
+  const path = await putChapterText(env, ch, text);
+  await env.DB.batch([
+    fix,
+    env.DB.prepare(
+      "UPDATE chapter SET r2_path = ?, word_count = ?, version = version + 1, logic_version = version + 1, updated_at = ? WHERE id = ?",
+    ).bind(path, wordCount(text), t, chapterId),
+    env.DB.prepare("UPDATE book SET word_count = (SELECT COALESCE(SUM(word_count), 0) FROM chapter WHERE book_id = ?), updated_at = ? WHERE id = ?").bind(
+      ch.book_id,
+      t,
+      ch.book_id,
+    ),
+  ]);
+}
+
+export async function saveChapterText(env: Env, chapterId: string, text: string, status: string, summary?: string, isRewrite = false) {
+  const ch = await loadChapter(env, chapterId);
+  const path = await putChapterText(env, ch, text);
   const t = now();
   await env.DB.batch([
     env.DB.prepare(
-      `UPDATE chapter SET r2_path = ?, word_count = ?, status = ?, version = version + 1,
+      `UPDATE chapter SET r2_path = ?, word_count = ?, status = ?, version = version + 1, ai_score = NULL,
+         rewrites = CASE WHEN ? THEN rewrites + 1 ELSE 0 END,
          summary = COALESCE(?, summary), updated_at = ? WHERE id = ?`,
-    ).bind(path, wordCount(text), status, summary ? str(summary) : null, t, chapterId),
+    ).bind(path, wordCount(text), status, isRewrite ? 1 : 0, summary ? str(summary) : null, t, chapterId),
     env.DB.prepare(
       `UPDATE book SET word_count = (SELECT COALESCE(SUM(word_count), 0) FROM chapter WHERE book_id = ?),
          status = CASE WHEN status IN ('idea', 'outline') THEN 'writing' ELSE status END, updated_at = ?
@@ -298,7 +484,33 @@ export async function buildContext(env: Env, job: JobRow): Promise<any> {
     case "beats":
     case "draft":
     case "polish":
+    case "review":
       return bookContext(env, job.book_id!, payload);
+    case "rewrite": {
+      const ctx = await bookContext(env, job.book_id!, payload);
+      const row = await env.DB.prepare("SELECT ai_score, report_json FROM chapter_review WHERE chapter_id = ? ORDER BY version DESC, id DESC LIMIT 1")
+        .bind(payload.chapter_id)
+        .first<{ ai_score: number; report_json: string }>();
+      if (row) ctx.review = { ...JSON.parse(row.report_json), ai_score: row.ai_score };
+      return ctx;
+    }
+    case "logic_check":
+    case "logic_fix": {
+      const ctx = await bookContext(env, job.book_id!, payload);
+      ctx.book_chapters = await Promise.all(
+        ctx.segments.map(async (s: any) => {
+          const obj = await env.LIB.get(chapterPath(ctx.book.slug, s.ord));
+          return { ord: s.ord, title: s.title, text: obj ? await obj.text() : "" };
+        }),
+      );
+      if (job.kind === "logic_fix") {
+        const row = await env.DB.prepare("SELECT report_json FROM chapter_logic WHERE chapter_id = ? AND version = ? ORDER BY id DESC LIMIT 1")
+          .bind(payload.chapter_id, ctx.current.version)
+          .first<{ report_json: string }>();
+        ctx.logic = row ? JSON.parse(row.report_json) : { issues: [] };
+      }
+      return ctx;
+    }
   }
 }
 
@@ -329,7 +541,7 @@ async function bookContext(env: Env, bookId: string, payload: any) {
   characters.forEach((c) => delete c._id);
   const segments = (
     await env.DB.prepare(
-      `SELECT c.id AS chapter_id, c.ord, c.title, c.summary, c.status, c.word_count, o.data_json
+      `SELECT c.id AS chapter_id, c.ord, c.title, c.summary, c.status, c.word_count, c.version, o.data_json
        FROM chapter c LEFT JOIN outline_node o ON o.id = c.outline_node_id
        WHERE c.book_id = ? ORDER BY c.ord`,
     )

@@ -160,6 +160,7 @@ def draft(payload: dict, ctx: dict) -> str:
 - 本段约 {cur.get('target_words') or 3000} 字，第一人称（除非设定另有要求），对话推动，节奏快
 - 每个节拍都要写成具体场景，不要概括；人物说话符合各自 speech_style
 - 不要出现"总之""不禁""仿佛""心中五味杂陈"这类套话，不要每段都用排比和感叹
+- 人物卡只是你的参考，外貌、服饰不要成段搬进正文，挑一两个读者记得住的细节放在动作里带出来；第一人称只能写“我”看得见、听得到的
 - 不写标题、不写解释，直接输出正文
 
 正文写完后，另起一行输出 {SUMMARY_MARK}，然后用 100 字以内概括本段发生的事（给后续段落做上下文用）。"""
@@ -184,6 +185,208 @@ def polish(payload: dict, ctx: dict) -> str:
 {ctx.get('current_text', '')}
 
 只输出润色后的完整正文，不写标题和说明。"""
+
+
+# What the reviewer scores, each 0-100 where higher reads more machine-made.
+# ai_score is their mean, computed by us, so the number can't drift from the parts.
+AI_DIMENSIONS = {
+    "句式模板": "反复出现的句式：不是A而是B、一字一顿式短句收尾、每段都用金句或钩子结尾、三连排比、“像X一样”的比喻密度",
+    "陈词套话": "网文和 AI 共用的现成说法：瞳孔骤缩、死一般的寂静、全场死寂、倒吸一口凉气、嘴角勾起、黑沉沉的眸子",
+    "描写堆砌": "人物一出场就把外貌、服饰、品牌、气质整段列出来，读着像把人物卡抄进正文；形容词串",
+    "情绪直给": "把情绪和潜台词直接写明，替读者下结论；缺少留白，反应都是同一种夸张幅度",
+    "对话失真": "台词工整得像念稿，人人说完整句子，没有打断、跑题、口头习惯；台词只为推情节和解释设定",
+    "细节空泛": "细节是通用的、可替换到任何故事里的；缺少只有这个行当、这个人才知道的具体观察",
+    "节奏单调": "段落长短和起承转合过于均匀，一路同样的强度，每个场景都是同一种冲突—打脸结构",
+}
+
+
+def review(payload: dict, ctx: dict) -> str:
+    cur = ctx["current"]
+    dims = "\n".join(f"- {k}：{v}" for k, v in AI_DIMENSIONS.items())
+    shape = ", ".join(f'"{k}":0' for k in AI_DIMENSIONS)
+    return f"""你同时是从业多年的网文主编和中文 AI 文本鉴别专家。仔细通读下面这段短故事正文，别急着下结论，逐句找证据。
+
+{_book_head(ctx)}
+
+{_characters(ctx)}
+
+全篇分段：
+{_outline_lines(ctx)}
+
+{('上一段结尾：' + chr(10) + ctx['previous_tail']) if ctx.get('previous_tail') else '这是全篇第一段。'}
+
+待审正文（第 {cur['ord']} 段《{cur['title']}》）：
+<正文>
+{ctx.get('current_text', '')}
+</正文>
+
+一、AI 味打分。按下面每个维度给 0-100 分，分数越高越像机器写的：
+{dims}
+
+分档标准（严格执行，不要客气，也不要都打中间分）：
+- 0-20：像成熟作者写的，几乎找不到模式化痕迹
+- 21-40：整体像人写的，偶有模式化的地方，读者不会起疑
+- 41-60：有经验的读者能感觉到模板味，需要改
+- 61-80：明显是 AI 写完再润色的，大段都是这种味道
+- 81-100：典型的 AI 原始输出
+
+每个分数都要能在正文里找到证据。网文本来就有类型套路，只有当它读起来模式化、没有人味时才算 AI 味。
+
+二、故事质量 quality（0-100，越高越好）：钩子、人物是否立得住、情节逻辑、是否想继续读。
+
+三、列出最值得改的问题，最多 12 条，每条引用原文（30 字以内，必须一字不差）。type 取 AI味 / 逻辑 / 人设 / 节奏 之一。
+逻辑问题要特别留意：前后矛盾、人物知道了不该知道的事、前文没交代的东西突然出现。
+
+四、rewrite_brief：写给改写作者的 3-6 条具体指令，说清楚要怎么改、不能动什么（情节走向和节拍不能动）。
+
+只输出一个 JSON 对象，不要代码块，格式：
+{{"dimensions":{{{shape}}},"quality":0,"verdict":"两三句总评，直说","strengths":["这段写得好、改写时要保留的地方"],"issues":[{{"type":"AI味","quote":"","problem":"","fix":""}}],"rewrite_brief":["",""]}}"""
+
+
+def score_review(report: dict) -> dict:
+    """Validate a review reply and add ai_score; raises ValueError if unusable."""
+    dims = report.get("dimensions") or {}
+    try:
+        values = [float(dims[k]) for k in AI_DIMENSIONS]
+    except (KeyError, TypeError, ValueError) as e:
+        raise ValueError(f"review reply is missing a dimension: {e}") from e
+    if any(not 0 <= v <= 100 for v in values):
+        raise ValueError("review dimension out of range")
+    report["ai_score"] = round(sum(values) / len(values))
+    return report
+
+
+def rewrite(payload: dict, ctx: dict) -> str:
+    cur = ctx["current"]
+    report = ctx.get("review") or {}
+    issues = "\n".join(
+        f"- [{i.get('type', '')}] “{i.get('quote', '')}”：{i.get('problem', '')}{(' 建议：' + i['fix']) if i.get('fix') else ''}"
+        for i in report.get("issues") or []
+    )
+    brief = "\n".join(f"- {b}" for b in report.get("rewrite_brief") or [])
+    keep = "\n".join(f"- {k}" for k in report.get("strengths") or [])
+    return f"""你是有十年经验的网文作者。下面这段正文被主编打回了，读起来太像 AI 写的。请你用自己的笔重写这一段，不是逐句改词。
+
+{_book_head(ctx)}
+
+{_characters(ctx)}
+
+全篇分段：
+{_outline_lines(ctx)}
+
+{('上一段结尾（请自然衔接）：' + chr(10) + ctx['previous_tail']) if ctx.get('previous_tail') else ''}
+
+主编的审稿意见（AI 味 {report.get('ai_score', '?')} 分）：
+{report.get('verdict', '')}
+
+要改的问题：
+{issues or '（无）'}
+
+改写指令：
+{brief or '（无）'}
+
+要保留的地方：
+{keep or '（无）'}
+
+硬性要求：
+- 情节走向、节拍顺序、人物关系、已埋的线索一个都不能动；逻辑问题按意见修
+- 人物卡只是你的参考。外貌、服饰不要成段搬进正文，挑一两个读者记得住的细节，放在动作里带出来
+- 少用比喻，别让每段都以金句或钩子收尾；长短段落要有变化，有的地方可以平淡、可以闲笔
+- 台词要像真人说话：可以说半句、打断、答非所问
+- 多写只有干这一行、只有这个人才会注意到的细节
+- 人称和全文语气与原文一致；使用中文全角标点（，。：；！？“”）；字数在原文的 85%-110% 之间{('；' + ctx['instruction']) if ctx.get('instruction') else ''}
+
+原文：
+{ctx.get('current_text', '')}
+
+只输出重写后的完整正文，不写标题和说明。正文写完后，另起一行输出 {SUMMARY_MARK}，然后用 100 字以内概括本段发生的事（给后续段落做上下文用）。"""
+
+
+def _whole_book(ctx: dict) -> str:
+    return "\n\n".join(f"【第 {c['ord']} 段 {c.get('title', '')}】\n{c.get('text', '')}" for c in ctx.get("book_chapters") or [])
+
+
+def logic_check(payload: dict, ctx: dict) -> str:
+    return f"""你是小说的连续性校对，只查“硬错误”：读者对照全书能指出来、不需要审美判断的矛盾。
+
+{_book_head(ctx)}
+
+全书正文：
+{_whole_book(ctx)}
+
+只检查第 {ctx['current']['ord']} 段，其他段落用来核对。要查的类型：
+- 时间：钟点、时长、日期、先后顺序算不上。先把这一段和相关段落的时间点按顺序列出来，再逐个核对“半个钟头前”“两三天以前”这类说法
+- 知情：人物说了或做了此刻不可能知道的事
+- 事实：与已发生的事不符（谁接的谁、谁在场、东西在哪、伤在哪、称呼、年龄、数字）
+- 因果：动作或场景衔接不上，比如人没进门就在屋里
+
+不要报这些：文风、节奏、AI 味；伏笔和反转安排得好不好；情节够不够精彩；不确定的猜测。人物明知故说（撒谎、挑衅、演戏），且上下文能看出来的，不算错。
+
+只输出 JSON，不要代码块：
+{{
+  "timeline": ["按先后列出的时间点，每条注明第几段"],
+  "issues": [
+    {{
+      "type": "时间/知情/事实/因果",
+      "quote": "第 {ctx['current']['ord']} 段里出错的原文，逐字引用，40 字以内",
+      "evidence": "矛盾的依据，注明第几段并逐字引用",
+      "problem": "错在哪，一句话",
+      "fix": "改动最小的修法，一句话"
+    }}
+  ]
+}}
+没有硬错误时 issues 为 []。"""
+
+
+def check_logic_report(report: dict) -> dict:
+    if not isinstance(report.get("issues"), list):
+        raise ValueError("logic report has no issues list")
+    return report
+
+
+def logic_fix(payload: dict, ctx: dict) -> str:
+    issues = "\n".join(
+        f"- [{i.get('type', '')}] “{i.get('quote', '')}”：{i.get('problem', '')} 依据：{i.get('evidence', '')} 建议：{i.get('fix', '')}"
+        for i in (ctx.get("logic") or {}).get("issues") or []
+    )
+    return f"""你是小说的责任编辑。校对在第 {ctx['current']['ord']} 段查出了下面这些连续性错误。只修这些错误，其他一个字都不要动，不改情节，不润色。
+
+{_book_head(ctx)}
+
+全书正文：
+{_whole_book(ctx)}
+
+校对查出的错误：
+{issues}
+
+要求：
+- 先对照全书核实。校对说错了，或者要改情节才能修的，不要改，写进 skipped
+- old 从第 {ctx['current']['ord']} 段逐字复制，在这一段只出现一次，够定位就好，通常是一句话
+- new 只改到矛盾消失为止，长度接近原句，语气和上下文一致，使用中文全角标点
+
+只输出 JSON，不要代码块：
+{{
+  "edits": [{{ "old": "原句", "new": "改后的句子", "why": "修了什么，一句话" }}],
+  "skipped": [{{ "quote": "校对引用的原文", "why": "为什么不改，一句话" }}]
+}}"""
+
+
+def apply_edits(text: str, reply: dict) -> dict:
+    """Apply a logic_fix reply. An edit is only used if its text occurs exactly once."""
+    edits = reply.get("edits")
+    if not isinstance(edits, list):
+        raise ValueError("logic fix has no edits list")
+    applied, skipped = [], list(reply.get("skipped") or [])
+    for e in edits:
+        old, new = str(e.get("old") or ""), str(e.get("new") or "")
+        if old and new and text.count(old) == 1:
+            text = text.replace(old, normalize_punct(new))
+            applied.append(e)
+        else:
+            skipped.append({"quote": old, "why": "没有改：这句在原文里找不到或不止一处"})
+    if edits and not applied:
+        raise ValueError("no edit matched the text")
+    return {"text": text, "edits": applied, "skipped": skipped}
 
 
 _CJK = r"[　-〿一-鿿＀-￯“”‘’]"

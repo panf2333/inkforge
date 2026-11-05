@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { requireAccess, requireRunner } from "./auth";
-import { buildContext, chapterPath, claim, complete, enqueue, fail, newId, now, progress, saveChapterText } from "./jobs";
+import { advance, AI_SCORE_MAX, buildContext, chapterPath, claim, complete, defer, enqueue, fail, MAX_REWRITES, newId, now, progress, saveChapterText } from "./jobs";
 import { ingestRanking } from "./research";
 import type { AppEnv, Env, JobKind } from "./types";
 
@@ -188,7 +188,7 @@ app.get("/books/:id", async (c) => {
     db.prepare("SELECT * FROM relation WHERE book_id = ?").bind(id).all(),
     db
       .prepare(
-        `SELECT c.id, c.ord, c.title, c.status, c.word_count, c.version, c.summary, c.updated_at,
+        `SELECT c.id, c.ord, c.title, c.status, c.word_count, c.version, c.summary, c.updated_at, c.ai_score, c.rewrites, c.logic_version,
                 o.id AS outline_node_id, o.data_json
          FROM chapter c LEFT JOIN outline_node o ON o.id = c.outline_node_id
          WHERE c.book_id = ? ORDER BY c.ord`,
@@ -204,6 +204,8 @@ app.get("/books/:id", async (c) => {
     characters: characters.results.map((ch) => ({ ...ch, data: JSON.parse(ch.data_json), data_json: undefined })),
     relations: relations.results,
     segments: segments.results.map((s) => ({ ...s, outline: JSON.parse(s.data_json ?? "{}"), data_json: undefined })),
+    ai_score_max: AI_SCORE_MAX,
+    max_rewrites: MAX_REWRITES,
   });
 });
 
@@ -242,6 +244,45 @@ app.patch("/books/:id", async (c) => {
   }
   if (stmts.length) await c.env.DB.batch(stmts);
   return c.json({ ok: true });
+});
+
+// Books with something to read, finished ones first.
+app.get("/shelf", async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT b.id, b.title, b.channel, b.premise, b.word_count, b.updated_at,
+       (SELECT json_group_array(t.name) FROM book_tag bt JOIN tag t ON t.id = bt.tag_id WHERE bt.book_id = b.id) AS tags,
+       COUNT(c.id) AS chapters,
+       SUM(c.status != 'todo') AS written,
+       SUM(c.status IN ('todo', 'draft')) AS unfinished,
+       SUM(c.status = 'flagged') AS flagged,
+       ROUND(AVG(c.ai_score)) AS ai_score
+     FROM book b JOIN chapter c ON c.book_id = b.id
+     WHERE b.status != 'dropped'
+     GROUP BY b.id HAVING written > 0
+     ORDER BY unfinished > 0, b.updated_at DESC`,
+  ).all<any>();
+  return c.json({
+    ai_score_max: AI_SCORE_MAX,
+    books: results.map((b) => ({ ...b, tags: JSON.parse(b.tags), finished: b.unfinished === 0 })),
+  });
+});
+
+// The whole book for the reader.
+app.get("/books/:id/read", async (c) => {
+  const book = await c.env.DB.prepare("SELECT id, slug, title, channel, premise, word_count FROM book WHERE id = ?").bind(c.req.param("id")).first<any>();
+  if (!book) return c.json({ error: "not found" }, 404);
+  const { results } = await c.env.DB.prepare(
+    "SELECT id, ord, title, status, word_count, ai_score, r2_path FROM chapter WHERE book_id = ? ORDER BY ord",
+  )
+    .bind(book.id)
+    .all<any>();
+  const chapters = await Promise.all(
+    results.map(async ({ r2_path, ...ch }) => {
+      const obj = r2_path ? await c.env.LIB.get(r2_path) : null;
+      return { ...ch, text: obj ? await obj.text() : "" };
+    }),
+  );
+  return c.json({ book, chapters, ai_score_max: AI_SCORE_MAX });
 });
 
 app.get("/books/:id/export", async (c) => {
@@ -342,6 +383,26 @@ app.get("/chapters/:id/versions/:v", async (c) => {
   return c.json({ text: obj ? await obj.text() : null });
 });
 
+app.get("/chapters/:id/reviews", async (c) => {
+  const { results } = await c.env.DB.prepare(
+    "SELECT id, version, ai_score, quality, report_json, model, created_at FROM chapter_review WHERE chapter_id = ? ORDER BY version DESC, id DESC LIMIT 20",
+  )
+    .bind(c.req.param("id"))
+    .all<any>();
+  return c.json(results.map(({ report_json, ...r }) => ({ ...r, ...JSON.parse(report_json) })));
+});
+
+app.get("/chapters/:id/logic", async (c) => {
+  const { results } = await c.env.DB.prepare(
+    "SELECT id, version, report_json, fix_json, model, created_at FROM chapter_logic WHERE chapter_id = ? ORDER BY version DESC, id DESC LIMIT 20",
+  )
+    .bind(c.req.param("id"))
+    .all<any>();
+  return c.json(
+    results.map(({ report_json, fix_json, ...r }) => ({ ...r, ...JSON.parse(report_json), fix: fix_json ? JSON.parse(fix_json) : null })),
+  );
+});
+
 app.put("/chapters/:id", async (c) => {
   const body = await c.req.json<{ text: string }>();
   await saveChapterText(c.env, c.req.param("id"), body.text ?? "", "final");
@@ -350,13 +411,14 @@ app.put("/chapters/:id", async (c) => {
 
 // ---------------------------------------------------------------- jobs
 
-const BOOK_JOBS: JobKind[] = ["characters", "beats", "draft", "polish"];
+const BOOK_JOBS: JobKind[] = ["characters", "beats", "draft", "polish", "review", "rewrite"];
+const CHAPTER_JOBS: JobKind[] = ["draft", "polish", "review", "rewrite"];
 
 app.post("/books/:id/jobs", async (c) => {
   const bookId = c.req.param("id");
   const body = await c.req.json<{ kind: JobKind; chapter_id?: string; instruction?: string; force?: boolean }>();
   if (!BOOK_JOBS.includes(body.kind)) return c.json({ error: "bad kind" }, 400);
-  if ((body.kind === "draft" || body.kind === "polish") && !body.chapter_id) {
+  if (CHAPTER_JOBS.includes(body.kind) && !body.chapter_id) {
     return c.json({ error: "chapter_id required" }, 400);
   }
   if (body.kind === "beats" && !body.force) {
@@ -371,6 +433,15 @@ app.post("/books/:id/jobs", async (c) => {
   if (active) return c.json({ job_id: active });
   const jobId = await enqueue(c.env, body.kind, { chapter_id: body.chapter_id, instruction: body.instruction }, bookId);
   return c.json({ job_id: jobId });
+});
+
+// Write the rest of the book: each chapter is drafted, reviewed, and rewritten
+// until it passes. Safe to call again to resume.
+app.post("/books/:id/write", async (c) => {
+  const bookId = c.req.param("id");
+  const n = await c.env.DB.prepare("SELECT COUNT(*) AS n FROM chapter WHERE book_id = ?").bind(bookId).first<number>("n");
+  if (!n) return c.json({ error: "先生成节拍表" }, 400);
+  return c.json({ job_id: await advance(c.env, bookId) });
 });
 
 app.get("/jobs", async (c) => {
@@ -551,6 +622,12 @@ app.post("/runner/jobs/:id/complete", async (c) => {
 app.post("/runner/jobs/:id/fail", async (c) => {
   const body = await c.req.json<{ runner_id: string; error: string; retry?: boolean }>();
   await fail(c.env, c.req.param("id"), body.runner_id, body.error, body.retry ?? true);
+  return c.json({ ok: true });
+});
+
+app.post("/runner/jobs/:id/defer", async (c) => {
+  const body = await c.req.json<{ runner_id: string; error: string; wait_seconds: number }>();
+  await defer(c.env, c.req.param("id"), body.runner_id, body.error, body.wait_seconds);
   return c.json({ ok: true });
 });
 

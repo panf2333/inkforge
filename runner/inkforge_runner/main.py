@@ -15,7 +15,7 @@ import threading
 import time
 
 from . import crawl_fanqie, pricing, prompts
-from .agy import AgyError, parse_json, run_once
+from .agy import AgyError, QuotaError, parse_json, run_once
 from .api import Api, ApiError
 
 log = logging.getLogger("inkforge.runner")
@@ -25,16 +25,31 @@ PRICES: pricing.Prices | None = None  # set in main()
 # Initial routing from the 2026-10-29 pilot (docs/benchmarks). Each task lists
 # models in fallback order; creative tasks never fall back to a free API tier.
 DEFAULT_ROUTES: dict[str, list[str]] = {
-    "idea_generate": ["gemini-4-argon-medium", "claude-sonnet-5-5-medium"],
-    "idea_variants": ["gemini-4-argon-medium", "claude-sonnet-5-5-medium"],
+    # Argon's medium effort does no thinking at all (0 thinking tokens). In the
+    # 2026-11-05 trial, drafting on high scored about 3 points lower on AI score
+    # and about 5 higher on quality, for about 6x the output tokens.
+    "idea_generate": ["gemini-4-argon-high", "gemini-4-argon-medium", "claude-sonnet-5-5-medium"],
+    "idea_variants": ["gemini-4-argon-high", "gemini-4-argon-medium", "claude-sonnet-5-5-medium"],
     "idea_normalize": ["gemini-3.8-flash-low", "gemini-4-argon-low"],
-    "characters": ["claude-opus-5-5-medium", "claude-sonnet-5-5-medium"],
-    "beats": ["claude-opus-5-5-medium", "claude-sonnet-5-5-medium"],
-    "draft": ["gemini-4-argon-medium", "claude-sonnet-5-5-medium"],
-    "polish": ["claude-sonnet-5-5-medium", "claude-opus-5-5-medium"],
+    # "cc/" is the local Claude Code CLI, used when agy's Claude quota runs out.
+    "characters": ["claude-opus-5-5-medium", "cc/claude-opus-5-5-medium", "claude-sonnet-5-5-medium"],
+    "beats": ["claude-opus-5-5-medium", "cc/claude-opus-5-5-medium", "claude-sonnet-5-5-medium"],
+    "draft": ["gemini-4-argon-high", "gemini-4-argon-medium", "claude-sonnet-5-5-medium"],
+    "polish": ["claude-sonnet-5-5-medium", "cc/claude-sonnet-5-5-medium", "claude-opus-5-5-medium"],
+    # Only Argon reviews, so scores stay comparable across versions.
+    "review": ["gemini-4-argon-high", "gemini-4-argon-medium"],
+    # In the 2026-11-05 trial Opus brought a chapter from about 60 to 36; Sonnet
+    # and Argon only reached about 50.
+    "rewrite": ["claude-opus-5-5-medium", "cc/claude-opus-5-5-medium", "claude-sonnet-5-5-medium"],
+    # In the 2026-11-05 trial on one chapter, Flash high found the same two timeline
+    # errors in both runs (about 6 min each). Flash low took 13 s but its findings
+    # differed each run and included false alarms. Argon high timed out at 500 s.
+    "logic_check": ["gemini-3.8-flash-high", "gemini-3.8-flash-medium"],
+    # The reply is a few replaced sentences, not a whole chapter.
+    "logic_fix": ["claude-opus-5-5-medium", "cc/claude-opus-5-5-medium", "claude-sonnet-5-5-medium"],
 }
 
-JSON_TASKS = {"idea_generate", "idea_variants", "idea_normalize", "characters", "beats"}
+JSON_TASKS = {"idea_generate", "idea_variants", "idea_normalize", "characters", "beats", "review", "logic_check", "logic_fix"}
 
 
 class Cancelled(Exception):
@@ -88,27 +103,42 @@ def run_job(api: Api, job: dict, ctx: dict, routes: dict, workdir: str, timeout:
     stream = Streamer(api, job["id"])
     usage: list[dict] = []
     last_err: Exception | None = None
+    quota_waits: list[float] = []
     for model in routes.get(kind, DEFAULT_ROUTES[kind]):
         for attempt in range(2):  # second try only for unparsable JSON
             try:
                 res = run_once(model, prompt, workdir, timeout=timeout, on_delta=stream)
             except AgyError as e:
                 last_err = e
+                if isinstance(e, QuotaError):
+                    quota_waits.append(e.wait_seconds)
                 log.warning("%s on %s failed: %s", kind, model, e)
                 break  # next model
             usage.append(PRICES.annotate(res.usage) if PRICES else res.usage)
             stream.flush()
             if kind in JSON_TASKS:
                 try:
-                    return parse_json(res.text), usage
+                    data = parse_json(res.text)
+                    if kind == "review":
+                        data = prompts.score_review(data)
+                        data.update(model=model, version=ctx["current"]["version"])
+                    elif kind == "logic_check":
+                        data = prompts.check_logic_report(data)
+                        data.update(model=model, version=ctx["current"]["version"])
+                    elif kind == "logic_fix":
+                        data = prompts.apply_edits(ctx.get("current_text", ""), data)
+                    return data, usage
                 except (ValueError, json.JSONDecodeError) as e:
                     last_err = e
                     log.warning("%s on %s returned bad JSON (attempt %d)", kind, model, attempt + 1)
                     continue
-            if kind == "draft":
+            if kind in ("draft", "rewrite"):
                 body, summary = prompts.split_summary(res.text)
                 return {"text": prompts.normalize_punct(body), "summary": summary}, usage
             return {"text": prompts.normalize_punct(res.text)}, usage
+    if quota_waits:
+        # A minute's margin: the reset time is only as exact as the reply.
+        raise QuotaError(f"模型额度用完，恢复后自动继续：{last_err}", min(quota_waits) + 60)
     raise AgyError(f"all models failed: {last_err}")
 
 
@@ -189,6 +219,9 @@ def serve(api: Api, routes: dict, workdir: str, timeout: float, poll: float):
             log.info("job %s done", job["id"])
         except Cancelled:
             log.info("job %s cancelled", job["id"])
+        except QuotaError as e:
+            log.warning("job %s waiting %.0fs for quota", job["id"], e.wait_seconds)
+            api.defer(job["id"], str(e), e.wait_seconds)
         except AgyError as e:
             api.fail(job["id"], str(e), retry=e.retryable)
         except ApiError as e:

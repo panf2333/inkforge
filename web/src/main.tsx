@@ -5,7 +5,9 @@ import { Starfield } from "./components";
 import BookPage from "./pages/Book";
 import BooksPage from "./pages/Books";
 import IdeasPage from "./pages/Ideas";
+import ReaderPage from "./pages/Reader";
 import ResearchPage from "./pages/Research";
+import ShelfPage from "./pages/Shelf";
 import UsagePage from "./pages/Usage";
 import "./styles.css";
 
@@ -24,6 +26,7 @@ function App() {
           <NavLink to="/" end>
             创意池
           </NavLink>
+          <NavLink to="/shelf">书架</NavLink>
           <NavLink to="/books">书库</NavLink>
           <NavLink to="/research">调研</NavLink>
           <NavLink to="/usage">任务</NavLink>
@@ -31,6 +34,8 @@ function App() {
         <main>
           <Routes>
             <Route path="/" element={<IdeasPage />} />
+            <Route path="/shelf" element={<ShelfPage />} />
+            <Route path="/read/:id" element={<ReaderPage />} />
             <Route path="/books" element={<BooksPage />} />
             <Route path="/books/:id" element={<BookPage />} />
             <Route path="/research" element={<ResearchPage />} />
